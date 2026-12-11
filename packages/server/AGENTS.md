@@ -3,6 +3,7 @@
 ## Layout
 
 - `src/`: the modules, described in its `README.md`.
+- `docs/`: guides for deployers, linked from `README.md` by absolute GitHub URLs so the links work on npm. Update them with any change to an option, a CLI command, a tool, or a route.
 - `test/`: code shared by several modules' tests (bundles, media bundles and bytes, the `ProposalStore` and `MediaStore` contracts, a fake GitHub, and an HTTP wrapper for handlers), the editing and media end-to-end tests, and the packaging test.
 - `schema/`: the protocol's generated JSON Schema, checked in and shipped.
 - `tsdown.config.ts` and `tsconfig.build.json`: the package build.

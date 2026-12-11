@@ -6,6 +6,10 @@ The name is 刻面 (_kèmiàn_), the gemology term for "facet": one body of know
 
 **Status:** the MVP works. The demo is deployed on Cloudflare and tested at both levels with Claude web and Claude Code, and the first real deployment is live. Editing, where agents propose changes that land as pull requests, runs on the demo and isn't enabled on the first deployment yet. Media (images, videos, and other files, each described by a Markdown file beside it) is implemented and tested locally, not yet deployed. Progress, next steps, open questions, and known gaps are in the [roadmap](docs/roadmap.md).
 
+## Get Started
+
+To serve your own knowledge base, follow [`@kemian/server`](packages/server/README.md): mark it up, deploy the Worker, publish, and connect a client. Its [guides](packages/server/docs/) cover connecting clients, media, editing, and every option.
+
 ## Architecture
 
 ```mermaid
@@ -43,6 +47,7 @@ Terms used across the codebase, each defined in full where it's owned:
 | Directory                                            | Purpose                                                                                  | Status |
 | ---------------------------------------------------- | ---------------------------------------------------------------------------------------- | ------ |
 | [packages/server](packages/server/README.md)         | `@kemian/server`: the CLI, bundler, server, and Cloudflare Worker. Use Kemian from here. | stable |
+| [packages/server/docs](packages/server/docs/)        | Guides for deployers: connecting clients, media, editing, and the full reference.        |        |
 | [packages/server/src](packages/server/src/README.md) | Its six modules and how a request flows through them.                                    | stable |
 | [apps/demo](apps/demo/README.md)                     | A Worker serving the fixture knowledge base, with the end-to-end tests.                  | stable |
 | [fixtures](fixtures/README.md)                       | The invented knowledge base used by tests and the demo.                                  | stable |

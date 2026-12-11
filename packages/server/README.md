@@ -49,7 +49,7 @@ export default defineConfig({
 });
 ```
 
-Then run `npx kemian check`. It fails on anything that could leak: malformed markup, links from public content to private files, unclosed comments or code fences.
+Every option is in the [reference](https://github.com/C2verse/kemian/blob/HEAD/packages/server/docs/reference.md#config-file). Then run `npx kemian check`. It fails on anything that could leak: malformed markup, links from public content to private files, unclosed comments or code fences.
 
 ## 2. Deploy the Worker
 
@@ -84,85 +84,16 @@ The Worker needs an R2 bucket bound as `BUNDLES`, a KV namespace bound as `OAUTH
 - Public: add `https://<your worker>/mcp` as a remote MCP server. No login needed.
 - Private: add `https://<your worker>/mcp?access=private`. The client starts a GitHub login, and only identities listed under a level get in.
 
-The server offers `list`, `read`, and `search` tools, and each level's instructions, plus `view_media` when the level has media.
+In Claude Code, that's `claude mcp add --transport http notes https://<your worker>/mcp`. The server offers `list`, `read`, and `search` tools, and each level's instructions, plus `view_media` when the level has media. [Connecting clients](https://github.com/C2verse/kemian/blob/HEAD/packages/server/docs/clients.md) covers other clients, what each tool does, and fixing sign-in.
 
 ## 5. Add Media (Optional)
 
-Give each image, video, or other file a Markdown file named after it, beside it. For `projects/media/checkout.png`, write `projects/media/checkout.png.md`:
-
-```markdown
----
-summary: The checkout page with a coupon applied
-created: 2026-10-01
-visibility: public
----
-
-What the screenshot shows, for agents and search.
-```
-
-Link to the file itself, e.g. `![The checkout](media/checkout.png)`. A level gets a file only if it sees its description, so a link from public content to private media fails `kemian check`. A folder's `README.md` can set defaults under `media:`, e.g. `media: { created: 2026-10-01, license: CC-BY-4.0 }`. The [spec](https://github.com/C2verse/kemian/blob/HEAD/docs/privacy-markup.md#media) has the details.
-
-Keep the bytes out of Git with your knowledge base's `.gitignore` (e.g. `*.png`, `*.mp4`); Kemian still reads them. Store them on the Worker, in the same R2 bucket:
-
-```ts
-import { kemian, r2BundleStore, r2MediaStore } from '@kemian/server/cloudflare';
-
-export default kemian((env: Env) => ({
-  // …as above
-  media: { store: r2MediaStore(env.BUNDLES), token: env.KEMIAN_MEDIA_TOKEN },
-}));
-```
-
-Then, where the files are, run `KEMIAN_MEDIA_TOKEN=… npx kemian media push --url https://<your worker>`. It uploads the files the server lacks and records each one's `sha256` and `size` in its description; commit those. `kemian publish` needs neither the files nor the media token: the server refuses a build whose media it doesn't have. On a new clone, `kemian media pull` downloads the files.
-
-Media is served at `https://<your worker>/media/<sha256>`, only to levels that may see it; public media is cacheable forever. `read` turns links to media into those URLs.
+Give each image, video, or other file a Markdown file named after it, beside it, e.g. `checkout.png.md` with a `summary` and a `created` date, and link to the file itself. A level gets the file only if it sees its description. Keep the bytes out of Git; `kemian media push` stores them on the Worker, which serves them at `/media/<sha256>`. The [media guide](https://github.com/C2verse/kemian/blob/HEAD/packages/server/docs/media.md) walks through it.
 
 ## 6. Let Agents Propose Changes (Optional)
 
-Editors, signed in at the highest level, also get four tools: `note` files a finding in the inbox, `propose_edit` replaces exact snippets of a file, and `list_stale` and `resolve_stale` quiz the author on files due for review. Nothing changes until the author merges a pull request.
+Editors, signed in at the highest level, also get tools that propose notes, edits, and answers about stale files. The Worker only queues them; a scheduled `kemian proposals pull` in the content repository turns each into a pull request, with a `kemian/check` status that flags any change to what a lower level sees. The [editing guide](https://github.com/C2verse/kemian/blob/HEAD/packages/server/docs/editing.md) walks through it.
 
-Name the editors and keep proposals in the same R2 bucket:
+## Reference
 
-```ts
-import { kemian, r2BundleStore, r2ProposalStore } from '@kemian/server/cloudflare';
-
-export default kemian((env: Env) => ({
-  // …as above
-  editing: {
-    proposals: r2ProposalStore(env.BUNDLES),
-    editors: ['github:12345'],
-    proposalsToken: env.KEMIAN_PROPOSALS_TOKEN,
-  },
-}));
-```
-
-Give files a review interval per `status` in `kemian.config.ts`, e.g. `review: { intervals: { evolving: 30, stable: 180 } }`, and record a `verified: YYYY-MM-DD` date in a file's frontmatter when you confirm it. New notes go in `inbox/` unless `proposals: { notes: '…' }` says otherwise.
-
-Then pull proposals on a schedule. Each becomes a pull request with a `kemian/check` status and what each lower level gains or loses; `current` verdicts are committed straight to the default branch:
-
-```yaml
-on:
-  schedule: [{ cron: '0 * * * *' }]
-  workflow_dispatch:
-permissions:
-  contents: write
-  pull-requests: write
-  statuses: write
-jobs:
-  pull:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v5
-      - uses: actions/setup-node@v5
-        with: { node-version: 24 }
-      - run: npm ci
-      - run: npx kemian proposals pull --url https://<your worker>
-        env:
-          KEMIAN_PROPOSALS_TOKEN: ${{ secrets.KEMIAN_PROPOSALS_TOKEN }}
-          GITHUB_TOKEN: ${{ github.token }}
-      - run: git pull --ff-only && npx kemian publish --url https://<your worker>
-        env:
-          KEMIAN_PUBLISH_TOKEN: ${{ secrets.KEMIAN_PUBLISH_TOKEN }}
-```
-
-Allow GitHub Actions to create pull requests in the repository's settings (Actions → General → Workflow permissions). The last step publishes the verified dates, because commits pushed with `GITHUB_TOKEN` don't start other workflows. A pull request whose `kemian/check` fails changes what a level may see, or adds errors: read why before merging it. `kemian proposals pull --dry-run` shows what would happen without writing anything.
+Every option of `kemian.config.ts`, every CLI command, and every Worker option, binding, and route is in the [reference](https://github.com/C2verse/kemian/blob/HEAD/packages/server/docs/reference.md).
