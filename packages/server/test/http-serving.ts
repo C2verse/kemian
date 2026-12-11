@@ -24,7 +24,7 @@ export const serveOverHttp = async (
         new Request(`http://127.0.0.1${incoming.url ?? '/'}`, {
           method: incoming.method ?? 'GET',
           headers,
-          ...(hasBody ? { body: Buffer.concat(chunks).toString() } : {}),
+          ...(hasBody ? { body: Buffer.concat(chunks) } : {}),
         }),
       ).then(async (response) => {
         outgoing.writeHead(response.status, Object.fromEntries(response.headers));

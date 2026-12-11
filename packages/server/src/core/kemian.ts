@@ -3,6 +3,7 @@ import { Effect, Schema } from 'effect';
 
 import {
   type Bundle,
+  type BundleSet,
   decodeBundleSet,
   type Level,
   ProposalAcknowledgement,
@@ -11,7 +12,15 @@ import { type Identity, identityKeyOf, makeAccessPolicy, resolveLevel } from './
 import { BundleReader } from './bundle-reader.ts';
 import { type BundleStore, type BundleStoreError, fromStore } from './bundle-store.ts';
 import type { EditingOptions, EditorContext } from './editing.ts';
+import { LevelMedia } from './level-media.ts';
 import { buildMcpServer, type ExtendHook } from './mcp-server.ts';
+import { mediaHashOfPath, respondToMediaStore, respondWithMedia } from './media-handlers.ts';
+import {
+  fromMediaStore,
+  MEDIA_PATH_PREFIX,
+  type MediaOptions,
+  type MediaStoreError,
+} from './media-store.ts';
 import { fromProposalStore } from './proposal-store.ts';
 
 /**
@@ -34,6 +43,10 @@ export interface KemianOptions {
   readonly extend?: ExtendHook;
   /** Lets editors propose changes through the editing tools. Read-only for everyone without it. */
   readonly editing?: EditingOptions;
+  /** Serves media files; a bundle set that lists media can't be published without it. */
+  readonly media?: MediaOptions;
+  /** Public origin media URLs start with, e.g. `https://kb.example.com`. Defaults to the origin of each request. */
+  readonly publicUrl?: string;
 }
 
 /**
@@ -49,6 +62,13 @@ export interface Kemian {
   readonly handlePublish: (request: Request) => Promise<Response>;
   /** Serves a `kemian proposals pull` request: `GET /proposals` lists, `POST /proposals/acknowledge` drops. */
   readonly handleProposals: (request: Request) => Promise<Response>;
+  /** Serves `GET /media/<sha256>` for a caller with the given identity, if the caller's level may see it. */
+  readonly handleMedia: (
+    request: Request,
+    context: { readonly identity: Identity | undefined },
+  ) => Promise<Response>;
+  /** Serves a `kemian media push` or `pull` request under `/media-store/`. */
+  readonly handleMediaStore: (request: Request) => Promise<Response>;
   /** Returns the level a caller with the given identity sees, if any. */
   readonly resolveLevel: (identity: Identity | undefined) => Level | undefined;
 }
@@ -95,6 +115,7 @@ export const createKemian = (options: KemianOptions): Kemian => {
       if (level === undefined) return jsonError(403, 'This identity has no access level.');
       const reader = yield* readers.get(level);
       const caller = { level, bundle: reader.bundle, identity: context.identity };
+      const mediaBaseUrl = `${(options.publicUrl ?? new URL(request.url).origin).replace(/\/+$/u, '')}${MEDIA_PATH_PREFIX}`;
       const handler = createMcpHandler(() =>
         buildMcpServer({
           name: options.name ?? 'kemian',
@@ -103,6 +124,9 @@ export const createKemian = (options: KemianOptions): Kemian => {
           caller,
           editor: editorFor(context.identity, reader.bundle),
           extend: options.extend,
+          media:
+            options.media === undefined ? undefined : new LevelMedia(reader, options.media.store),
+          mediaUrlOf: (entry) => `${mediaBaseUrl}${entry.sha256}`,
         }),
       );
       return yield* Effect.promise(() => handler.fetch(request));
@@ -131,6 +155,8 @@ export const createKemian = (options: KemianOptions): Kemian => {
       const body = yield* Effect.tryPromise(() => request.json()).pipe(Effect.option);
       if (body._tag === 'None') return jsonError(400, 'The body must be JSON.');
       const bundleSet = yield* decodeBundleSet(body.value);
+      const mediaProblem = yield* findUnservableMedia(bundleSet, options.media);
+      if (mediaProblem !== undefined) return mediaProblem;
       yield* fromStore(() => options.store.replace(bundleSet));
       return Response.json({
         build: bundleSet.build,
@@ -144,6 +170,40 @@ export const createKemian = (options: KemianOptions): Kemian => {
         UnsupportedProtocolError: (error) => Effect.succeed(jsonError(400, error.message)),
         InvalidBundleError: (error) => Effect.succeed(jsonError(400, error.message)),
         BundleStoreError: (error) => Effect.succeed(jsonError(500, error.message)),
+        MediaStoreError: (error) => Effect.succeed(jsonError(500, error.message)),
+      }),
+      Effect.runPromise,
+    );
+
+  const handleMedia = (request: Request, context: { readonly identity: Identity | undefined }) =>
+    Effect.gen(function* () {
+      if (request.method !== 'GET' && request.method !== 'HEAD') {
+        return jsonError(405, 'Use GET to read media.');
+      }
+      const level = resolveLevel(policy, context.identity);
+      if (level === undefined) return jsonError(403, 'This identity has no access level.');
+      const sha256 = mediaHashOfPath(new URL(request.url).pathname);
+      if (sha256 === undefined || options.media === undefined) return jsonError(404, 'Not found.');
+      const reader = yield* readers.get(level);
+      return yield* respondWithMedia(request, {
+        media: new LevelMedia(reader, options.media.store),
+        sha256,
+        isAnonymous: context.identity === undefined,
+      });
+    }).pipe(
+      Effect.catchTags({
+        NothingPublishedError: () => Effect.succeed(jsonError(404, 'Not found.')),
+        LevelNotPublishedError: () => Effect.succeed(jsonError(404, 'Not found.')),
+        BundleStoreError: (error) => Effect.succeed(jsonError(500, error.message)),
+        MediaStoreError: (error) => Effect.succeed(jsonError(500, error.message)),
+      }),
+      Effect.runPromise,
+    );
+
+  const handleMediaStore = (request: Request) =>
+    respondToMediaStore(request, { media: options.media, isBearer }).pipe(
+      Effect.catchTags({
+        MediaStoreError: (error) => Effect.succeed(jsonError(500, error.message)),
       }),
       Effect.runPromise,
     );
@@ -186,6 +246,8 @@ export const createKemian = (options: KemianOptions): Kemian => {
     handleMcp,
     handlePublish,
     handleProposals,
+    handleMedia,
+    handleMediaStore,
     resolveLevel: (identity) => resolveLevel(policy, identity),
   };
 };
@@ -223,6 +285,28 @@ class ReaderCache {
     });
   }
 }
+
+const findUnservableMedia = (
+  bundleSet: BundleSet,
+  media: MediaOptions | undefined,
+): Effect.Effect<Response | undefined, MediaStoreError> =>
+  Effect.gen(function* () {
+    const entries = bundleSet.bundles.flatMap((bundle) => bundle.media ?? []);
+    if (entries.length === 0) return undefined;
+    if (media === undefined) {
+      return jsonError(400, 'The bundle set lists media, but this server has no media store.');
+    }
+    const hashes = [...new Set(entries.map((entry) => entry.sha256))];
+    const missing = new Set(yield* fromMediaStore(() => media.store.missing(hashes)));
+    if (missing.size === 0) return undefined;
+    const paths = [
+      ...new Set(entries.filter((entry) => missing.has(entry.sha256)).map((entry) => entry.path)),
+    ];
+    return jsonError(
+      409,
+      `Media isn't stored yet, so nothing was published: ${paths.toSorted().join(', ')}. Run \`kemian media push\` first.`,
+    );
+  });
 
 const jsonError = (status: number, message: string): Response =>
   Response.json({ error: message }, { status });

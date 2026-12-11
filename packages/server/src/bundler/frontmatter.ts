@@ -1,4 +1,4 @@
-import { parseDocument } from 'yaml';
+import { parseDocument, stringify } from 'yaml';
 
 /**
  * Markdown document split into its YAML frontmatter and body.
@@ -57,6 +57,23 @@ export const splitFrontmatter = (markdown: string): FrontmatterSplit => {
     return { frontmatter: {}, body, bodyFirstLine, problem: 'frontmatter must be a mapping' };
   }
   return { frontmatter: value, body, bodyFirstLine, problem: undefined };
+};
+
+/**
+ * Returns the text with frontmatter keys set, keeping the rest of the frontmatter and the body as written.
+ *
+ * Expects frontmatter that {@link splitFrontmatter} reads without problems; a document without frontmatter gets one.
+ */
+export const setFrontmatterKeys = (
+  text: string,
+  entries: Readonly<Record<string, string | number>>,
+): string => {
+  const split = splitFrontmatter(text);
+  if (split.bodyFirstLine === 1) return `---\n${stringify(entries)}---\n${text}`;
+  const lines = text.split('\n');
+  const document = parseDocument(lines.slice(1, split.bodyFirstLine - 2).join('\n'));
+  for (const [key, value] of Object.entries(entries)) document.set(key, value);
+  return `---\n${document.toString()}---\n${split.body}`;
 };
 
 const isRecord = (value: unknown): value is Readonly<Record<string, unknown>> =>

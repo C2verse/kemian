@@ -26,6 +26,9 @@ const privateFacts = [
   'recruiter',
   'peer-to-peer cache',
   'tidepool',
+  'Brightwater',
+  'atlas-service-map',
+  'ec6564776bf8acc3c284eca380a68d89c2c9baddfe484e92dc2ce05ed639955b',
 ];
 const excludedFacts = ['meetup-talk-transcript', 'everyone thinks'];
 
@@ -55,6 +58,18 @@ describe('buildBundleSet', () => {
     expect(
       excludedFacts.filter((fact) => isIn(publicBundle, fact) || isIn(privateBundle, fact)),
     ).toEqual([]);
+  });
+
+  it('lists private media only in the private bundle', async () => {
+    const { bundleSet } = await buildBundleSet({ configPath: fixtureConfig });
+    const [publicBundle, privateBundle] = bundleSet.bundles;
+    expect(publicBundle?.media?.map((entry) => entry.path)).toEqual([
+      'projects/media/lantern-completion.png',
+    ]);
+    expect(privateBundle?.media?.map((entry) => entry.path)).toEqual([
+      'projects/media/atlas-service-map.png',
+      'projects/media/lantern-completion.png',
+    ]);
   });
 
   it('applies the build overrides', async () => {

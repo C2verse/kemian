@@ -5,12 +5,15 @@ import {
 } from '@modelcontextprotocol/server';
 import { Schema } from 'effect';
 
-import type { Bundle, BundleFile, Level } from '../protocol/index.ts';
+import type { Bundle, BundleFile, BundleMedia, Level } from '../protocol/index.ts';
 import type { Identity } from './access.ts';
 import { type BundleReader, type FolderEntry, normalizePath } from './bundle-reader.ts';
 import { editingInstructions, registerEditingTools } from './editing-tools.ts';
 import type { EditorContext } from './editing.ts';
+import type { LevelMedia } from './level-media.ts';
 import { textResult, toToolSchema } from './mcp-tool.ts';
+import { rewriteMediaLinks } from './media-links.ts';
+import { formatMediaMetadata, formatSize, registerMediaTool } from './media-tool.ts';
 
 /**
  * Tool a deployment adds to the MCP server through {@link Extension.registerTool}.
@@ -82,8 +85,17 @@ export const buildMcpServer = async (options: {
   /** Editor the request is served for, who also gets the editing tools. */
   readonly editor?: EditorContext | undefined;
   readonly extend: ExtendHook | undefined;
+  /** Media the caller's level may see, when the server serves media. */
+  readonly media?: LevelMedia | undefined;
+  /** Returns the URL a media file is served at. */
+  readonly mediaUrlOf?: (entry: BundleMedia) => string;
 }): Promise<McpServer> => {
   const { reader, caller, editor } = options;
+  const mediaUrlOf = options.mediaUrlOf;
+  const urlOfMediaPath = (path: string): string | undefined => {
+    const entry = reader.media(path);
+    return entry === undefined || mediaUrlOf === undefined ? undefined : mediaUrlOf(entry);
+  };
   const isEditor = editor !== undefined;
   const server = new McpServer(
     { name: options.name, version: options.version },
@@ -111,7 +123,9 @@ export const buildMcpServer = async (options: {
       annotations: readOnly,
     },
     async ({ paths }) =>
-      textResult(paths.map((path) => readFile(reader, path, { isEditor })).join('\n\n')),
+      textResult(
+        paths.map((path) => readFile(reader, path, { isEditor, urlOfMediaPath })).join('\n\n'),
+      ),
   );
   server.registerTool(
     'search',
@@ -125,6 +139,9 @@ export const buildMcpServer = async (options: {
     async ({ query, limit }) => textResult(searchFiles(reader, query, limit ?? 10)),
   );
 
+  if (options.media !== undefined && (reader.bundle.media ?? []).length > 0) {
+    registerMediaTool(server, { reader, media: options.media, urlOfMediaPath });
+  }
   if (editor !== undefined) registerEditingTools(server, { reader, editor });
 
   await options.extend?.(
@@ -171,11 +188,32 @@ const listFolder = (
   );
   const instructions =
     folder === '' ? [instructionsFor(caller, { isEditor: options.isEditor })] : [];
-  const lines = entries.length === 0 ? ['(empty)'] : entries.map(formatEntry);
-  return [...instructions, heading.join('\n\n'), lines.join('\n')].join('\n\n');
+  const documents = entries.filter((entry) => entry.kind !== 'media');
+  const media = entries.filter((entry) => entry.kind === 'media');
+  const lines = entries.length === 0 ? ['(empty)'] : documents.map(formatEntry);
+  const mediaLines =
+    media.length === 0
+      ? []
+      : [
+          [
+            'Media (`read` a path for its description; `view_media` shows an image):',
+            ...media.map(formatEntry),
+          ].join('\n'),
+        ];
+  return [
+    ...instructions,
+    heading.join('\n\n'),
+    ...(lines.length === 0 ? [] : [lines.join('\n')]),
+    ...mediaLines,
+  ].join('\n\n');
 };
 
 const formatEntry = (entry: FolderEntry): string => {
+  if (entry.kind === 'media') {
+    const { media } = entry;
+    const alt = media.alt === '' ? '' : `${media.alt} `;
+    return `- ${media.path}: ${alt}(${media.type}, ${formatSize(media.size)})`;
+  }
   if (entry.kind === 'folder') {
     return `- ${entry.path}/${entry.summary === undefined ? '' : `: ${entry.summary}`}`;
   }
@@ -186,12 +224,25 @@ const formatEntry = (entry: FolderEntry): string => {
 const readFile = (
   reader: BundleReader,
   path: string,
-  options: { readonly isEditor: boolean },
+  options: {
+    readonly isEditor: boolean;
+    readonly urlOfMediaPath: (path: string) => string | undefined;
+  },
 ): string => {
   const file = reader.read(path);
   if (file === undefined) return `# ${normalizePath(path)}\n\nNot found.`;
   const build = options.isEditor ? reader.bundle.build.id : undefined;
-  return [`# ${file.path}`, formatMetadata(file, { build }), file.content]
+  const media = reader.media(file.path);
+  const content = rewriteMediaLinks(file.content, {
+    path: file.path,
+    urlOf: options.urlOfMediaPath,
+  });
+  return [
+    `# ${file.path}`,
+    formatMetadata(file, { build }),
+    media === undefined ? '' : formatMediaMetadata(media, options.urlOfMediaPath(media.path)),
+    content,
+  ]
     .filter((part) => part !== '')
     .join('\n\n');
 };

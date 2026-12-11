@@ -19,6 +19,7 @@ The name is 刻面 (_kèmiàn_), the gemology term for "facet": one body of know
 - **Content repo:** a user's folder of Markdown, usually a Git repo. Not part of Kemian.
 - **Level:** a named access level, such as `public` or `private`. Configuration declares levels as an ordered list, lowest first; each level sees everything the levels below it see. No name is special in the code.
 - **Bundle:** a JSON document with everything one level may see, already redacted.
+- **Media:** a binary file in the content repo, such as a screenshot or a video, described by a Markdown file beside it. Its bytes are stored by hash and served only to the levels that see its description.
 - **Bundle set:** the bundles of every level from one build, published and replaced together.
 - **Identity:** who a caller is, established by an auth provider (e.g. a GitHub user). Configuration maps identities to levels.
 
@@ -40,7 +41,7 @@ For the MVP, everything ships in one package, `@kemian/server`, organized into m
 | ------------ | --------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------- |
 | `protocol`   | `@kemian/server/protocol`   | The bundle schema, its types, the version check, and the generated JSON Schema. The contract every other module depends on.                                                         | `@kemian/protocol`          |
 | `search`     | `@kemian/server/search`     | The search index: built ahead of time by the bundler and loaded by the server.                                                                                                      | `@kemian/search`            |
-| `bundler`    | `@kemian/server/bundler`    | Parses the privacy markup and builds a bundle set from a folder of Markdown. Ships the `kemian` CLI (`build`, `check`, `publish`). Runs on Node.                                    | `@kemian/bundler-markdown`  |
+| `bundler`    | `@kemian/server/bundler`    | Parses the privacy markup and builds a bundle set from a folder of Markdown. Ships the `kemian` CLI (`build`, `check`, `publish`, `media`, `proposals`). Runs on Node.              | `@kemian/bundler-markdown`  |
 | `core`       | `@kemian/server/core`       | Platform-neutral logic on web-standard `Request` and `Response`: the `BundleStore` interface, publishing, level resolution, search, and the MCP tools. No platform or service APIs. | `@kemian/core`              |
 | `cloudflare` | `@kemian/server/cloudflare` | Wires core into a Cloudflare Worker: routes, the MCP handler, the OAuth provider, and a `BundleStore` on R2.                                                                        | `@kemian/server-cloudflare` |
 | `github`     | `@kemian/server/github`     | GitHub sign-in: a `SignInProvider` that turns a GitHub login into an identity like `github:12345`.                                                                                  | `@kemian/auth-github`       |
@@ -95,6 +96,17 @@ interface Bundle {
     meta?: Record<string, JsonValue>; // allowlisted frontmatter only
     content: string; // Markdown without frontmatter, redacted for this level
   }[];
+  media?: {
+    // media files this level may see; omitted when there are none
+    path: string; // the media file's path; its description is the file at `${path}.md` in this bundle
+    sha256: string; // lowercase hex digest of the bytes, which the server serves them by
+    type: string; // MIME type, e.g. image/png
+    size: number; // bytes
+    alt: string; // the description's summary, redacted for this level
+    created?: string; // YYYY-MM-DD
+    credit?: string; // redacted for this level
+    license?: string; // redacted for this level
+  }[];
 }
 
 interface BundleSet {
@@ -105,6 +117,7 @@ interface BundleSet {
 }
 ```
 
+- **Media is an optional field** (decided 2026-12-11), so it keeps protocol version 1: a server that doesn't know it drops it and serves the bundle without media, and links to media stay relative. The decoder checks that every media file's description is in the same bundle, so a bundle can't list media whose description it doesn't also hold.
 - **Level names** are lowercase letters, digits, and hyphens, starting with a letter (`^[a-z][a-z0-9-]*$`), so they're safe in URLs and as tag names.
 - **Compatibility:** adding an optional field keeps the protocol version; any other change increments it. Readers drop fields they don't know. The server rejects a protocol version it doesn't support and keeps its current build.
 - **The JSON Schema covers structure only.** Unique paths, unique levels, and matching build IDs can't be expressed in JSON Schema; the decoder checks them.
@@ -139,13 +152,14 @@ export default defineConfig({
   url: ({ path }) => `https://example.com/${path}`,
   review: { intervals: { evolving: 30, stable: 180 } }, // days until a file of each status is due for review
   proposals: { notes: 'inbox' }, // where `kemian proposals pull` puts new notes
+  media: { types: { heic: 'image/heic' }, maxSize: 25 * 1024 * 1024 }, // extra media types; size that warns
 });
 ```
 
 - `searchIndex: false` leaves the prebuilt index out of bundles.
 - Hooks can only leave content out: `filter` drops files from a level, and a hook that throws or returns anything but `true` drops the file too.
 - `.gitignore` files inside the knowledge base are honored, so build output such as `dist/` needs no `exclude`. Parent folders' `.gitignore` files and Git's global excludes aren't read, so a build doesn't depend on where the folder sits or on the machine.
-- The CLI is `kemian check`, `kemian build` (to `dist/kemian/bundle-set.json`), `kemian publish` (to a server's `/publish`, with the token from `KEMIAN_PUBLISH_TOKEN`), and `kemian proposals pull` (see [Editing](#editing)); each exits with code 1 when there are errors.
+- The CLI is `kemian check`, `kemian build` (to `dist/kemian/bundle-set.json`), `kemian publish` (to a server's `/publish`, with the token from `KEMIAN_PUBLISH_TOKEN`), `kemian media push` and `pull` (see [Media](#media)), and `kemian proposals pull` (see [Editing](#editing)); each exits with code 1 when there are errors.
 
 Worker (`apps/demo` is a complete example):
 
@@ -161,13 +175,14 @@ export default kemian((env: Env) => ({
     editors: ['github:12345'],
     proposalsToken: env.KEMIAN_PROPOSALS_TOKEN,
   },
+  media: { store: r2MediaStore(env.BUNDLES), token: env.KEMIAN_MEDIA_TOKEN },
   extend({ registerTool }, { level, bundle, identity }) {},
   fallback: (request, env, ctx) => new Response('…'),
 }));
 ```
 
 - Options are built once per Worker environment, so reader and search caches survive across requests in a Worker instance.
-- Routes: `/mcp` (with permissive CORS, since access is decided by bearer tokens, not cookies), `/publish`, `/proposals` and `/proposals/acknowledge` when editing is configured, the OAuth endpoints when sign-in is configured (`/authorize`, `/callback`, `/token`, `/register`, `/.well-known/…`), and everything else to `fallback` (404 by default).
+- Routes: `/mcp` (with permissive CORS, since access is decided by bearer tokens, not cookies), `/media/<sha256>` and `/media-store/…` when media is configured (see [Media](#media)), `/publish`, `/proposals` and `/proposals/acknowledge` when editing is configured, the OAuth endpoints when sign-in is configured (`/authorize`, `/callback`, `/token`, `/register`, `/.well-known/…`), and everything else to `fallback` (404 by default).
 
 ## Pipeline
 
@@ -179,7 +194,7 @@ content repo ── kemian build ──▶ bundle set ── kemian publish ─�
 - **The content repo pushes.** Its CI runs `kemian publish`, which sends the bundle set to the Worker's `PUT /publish` with a bearer token. A leaked token lets someone replace the content, but not read it.
 - **`/publish` validates against the protocol and replaces all levels together.** If validation fails, the current build stays, so a broken build never takes the server down.
 - **The `BundleStore` is on R2.** It writes a build's bundles under the build's ID, then switches a pointer to it; R2 is strongly consistent, so readers see one build or the other, never a mix. It keeps the previous build for readers still on it and deletes older ones. KV holds only OAuth tokens (M2).
-- **Credentials:** the content repo holds the publish token, and the proposals token when editing is on. The server holds no GitHub credentials.
+- **Credentials:** the content repo holds the publish token, and the proposals token when editing is on. The author holds the media token, which CI doesn't need. The server holds no GitHub credentials.
 
 ## MCP Server
 
@@ -187,6 +202,7 @@ content repo ── kemian build ──▶ bundle set ── kemian publish ─�
   - `list(path)`: a folder's entries with their summaries.
   - `read(paths)`: one or more files per call, to cut round trips.
   - `search(query)`: keyword search over the caller's bundle, with the bundle's prebuilt MiniSearch index, or one built on the first search when the bundle has none. The index is cached per Worker instance and build.
+  - `view_media(path)`: an image as MCP image content, or a description of any other media; offered only when the caller's bundle lists media (see [Media](#media)).
 - **Search matches numbers exactly** (decided 2026-11-14). A comma or period between digits stays in the term, so `110,000` is one term, and terms with digits get no prefix or typo matching. Typo matching also skips words under 4 letters. Loose matching of short terms made a search for `110,000` return files containing only `000` or `10`.
 - **Clients:** Claude (web and Code) is tested against the deployed demo, and ChatGPT will be supported too (decided 2026-11-14).
 - **The credential decides the level.** No token resolves to the configured anonymous level (`public` by default, or none to require login). A token resolves to an identity, and configuration maps it to a level. A caller with no matching level sees nothing. The level is resolved on every request, so configuration changes apply immediately.
@@ -200,6 +216,7 @@ content repo ── kemian build ──▶ bundle set ── kemian publish ─�
 ### Sign-in
 
 - **The Worker is its own OAuth authorization server**, built on the Workers OAuth Provider, with tokens and grants in a KV namespace bound as `OAUTH_KV`. Clients register dynamically at `/register`. Client ID Metadata Documents are off, since they need the `global_fetch_strictly_public` compatibility flag, which would also block requests to local test servers.
+- **The protected resource is the whole origin** (decided 2026-12-11), so one token covers `/mcp` and `/media/`. The OAuth provider protects only its resource's path and the paths below it, and binds each token to the resource. Tokens issued while the resource was `/mcp` are refused, so clients sign in again once. A client that sends the resource the metadata advertises, as the MCP SDK does, gets the origin; one that sends the MCP URL itself is refused with `invalid_target`, since the provider covers query variants of a resource, not paths below it.
 - **Anonymous requests skip it.** A request to `/mcp` without a token goes straight to the anonymous level. A request with a token, with `?access=<level>`, or to a Worker with `anonymous: false` goes through the OAuth server, which answers 401 with the resource metadata to start sign-in.
 - **Consent comes first.** `/authorize` shows which client is asking and where the token will go, then hands the browser to the sign-in provider. The library's helpers bind the consent page and the provider's `state` to the browser, so a forged page or a stolen code is refused. This guards against the MCP confused-deputy problem, since every client signs in through the same OAuth app.
 - **Identities without a level are refused at sign-in** with `access_denied`, so strangers never get a token. Since the level is resolved on every request, a token whose identity later loses its level gets 403.
@@ -276,6 +293,62 @@ merge ─▶ kemian publish ─▶ bundles
 - **`core`:** the four tools, a `ProposalStore` interface beside `BundleStore`, and the handler behind `/proposals`.
 - **`cloudflare`:** a `ProposalStore` on R2, and the `/proposals` routes for the CI job to read and acknowledge proposals, never through sign-in.
 - **`bundler`:** `kemian proposals pull`, talking to GitHub's REST API directly, so the job needs no Git credentials or local commits.
+
+## Media
+
+Content repos can hold images, videos, and other binary files (decided 2026-12-11), so that sites built from a knowledge base can embed screenshots and demos, and agents know what each shows. The bytes stay out of Git, and each file gets a level of its own by the same rules as text, since an image can't be partly redacted.
+
+### Description Files
+
+- **Every media file has a Markdown file named after it beside it:** `checkout.png` is described by `checkout.png.md`. A file is media when its extension is in the built-in table (common image, video, and audio types, and PDF) or in `media.types`; text types aren't allowed, since text belongs in Markdown. The body is ordinary content: searchable, readable, and redacted like any other file.
+- **Frontmatter:** `summary` (required, the alt text), `created` (required, a `YYYY-MM-DD` date), `visibility`, `sha256` and `size` (written by `kemian media push`), `credit` and `license` (a convention for media the author didn't make; Kemian can't tell who made a file), and anything else, which reaches bundles only through `frontmatter.keep` like any key. `status` doesn't apply; `updated` still dates the description.
+- **The capture date is `created`,** not `captured`: it also fits diagrams and exports that were made rather than captured. The key is configurable as `frontmatter.created`.
+- **Folder defaults live under a `media:` mapping** in a folder's `README.md`, e.g. `media: { created: 2026-10-12, license: CC-BY-4.0, visibility: private }`, and each key comes from the nearest folder that sets it. They're namespaced because a README's top-level keys already describe the README itself: its `summary` is the folder's, and a top-level `created` or `source` would be ambiguous. `summary`, `title`, `sha256`, and `size` are per file and ignored as defaults, with a warning. A media default `visibility` applies to descriptions only, after their own `visibility` and before the folder's level. A `media:` that isn't a mapping, an invalid level in it, or unreadable README frontmatter is an error, and makes descriptions below it default to the highest level.
+- **Image dimensions aren't recorded.** Reading them needs a parser per format; a description can carry `width` and `height` through `frontmatter.keep` when a site needs them.
+
+### One Privacy Rule
+
+- **Media follows its description.** A level gets a media file exactly when its bundle gets the description file: the same visibility, the same `filter` hook, the same exclusions (a glob that excludes either file excludes both), and the same treatment of errors. Media without a description is served to no level.
+- **Media is listed only when nothing is in doubt:** the description has no errors, and its hash is certain. A description without its file and without `sha256`, a file whose bytes don't match `sha256` or `size`, a malformed `sha256`, or a missing `summary` or `created` is an error, so the media is left out of every bundle, the highest included, and `kemian publish` refuses the build.
+- **Links are plain Markdown,** relative to the file containing them, e.g. `![Checkout](media/checkout.png)`. A link inside `<private>` is hidden like any content, and `alt="…"` can substitute a public file. A link to media is checked as a link to its description: a link from content a level sees to media it can't see is an error, and so is a link to media without a description. A link to excluded media is a warning, like a link to an excluded file.
+- **Warnings:** a media file without a description, a description nothing links to, a file over `media.maxSize` (25 MB by default), and a description whose file has an unknown extension.
+- **Lower levels' `alt`, `credit`, and `license` come from their redacted description**, rendered like titles and summaries, so they can use inline spans.
+
+### Bytes Out of Git
+
+- **Locally, media sits at its path,** and the content repo's own `.gitignore` keeps it out of Git, e.g. `*.png` and `*.mp4`. Kemian documents this and doesn't manage it.
+- **The bundler reads an ignored media file when its description isn't ignored,** an exception to honoring `.gitignore`: ignoring is how bytes stay out of Git, and the description is what says the file belongs to the knowledge base. Ignored folders are still skipped whole.
+- **The description is the pointer.** CI builds from `sha256` and `size` without the bytes. Where the file is present, the bundler hashes it and checks it against them, and serves an unpushed file's local hash with a warning.
+
+### Storage & Transfer
+
+- **Bytes are stored once by hash** in a `MediaStore`, shared by every level and build: on R2, at `media/sha256/<hash>` in the bundles' bucket. R2 checks each upload against the hash and refuses bytes that don't match. Files are never deleted, since an older build, or a re-capture reverted later, may list them again.
+- **`kemian media push`** hashes every described file present locally (skipping excluded descriptions), asks the server which hashes it lacks, uploads those, and only then writes `sha256` and `size` into each description, so a description never names bytes the server lacks. It edits frontmatter with the YAML library's document model, as proposals do, so comments and the order of keys survive.
+- **`kemian media pull`** downloads the files missing locally whose descriptions record a `sha256`, checks each against it, and writes it atomically. A file present locally is left alone, even if it differs.
+- **Both use their own media token** (`KEMIAN_MEDIA_TOKEN`), against `POST /media-store/missing`, `PUT /media-store/<sha256>`, and `GET /media-store/<sha256>`. The publish token was chosen to replace content without reading it, and `pull` reads every level's media, so it can't share that token. Push and pull run where the bytes are, on the author's machine, so CI never needs the media token.
+- **`/publish` refuses a bundle set whose media isn't stored,** answering 409 with the missing paths, and keeps the current build; a server without a media store refuses any bundle set with media. So `kemian publish` needs neither the bytes nor the media token, and no build can list bytes the server can't serve.
+
+### Serving
+
+- **`GET /media/<sha256>`** serves bytes by hash, only when the caller's level's bundle lists the hash. An unknown hash and a hash the level can't see both answer the same 404. The level is resolved as for MCP: no token is the anonymous level, and a token goes through the OAuth server, which accepts the same tokens as for `/mcp` (see [Sign-in](#sign-in)).
+- **The Worker checks access on every request, and nothing caches in front of that check** (a change from the original plan). The URL names only the hash, and the same bytes can be public in one build and private in the next; whether a hash is served depends on the current build's bundles, not on the URL. An edge cache keyed by URL that answers before the Worker runs would keep serving a file to anonymous callers after the author makes it private, or removes it, until the entry expired; with `immutable`, that's a year. Purging on every publish would need the Cloudflare API, a zone, and a token the Worker doesn't have, and a missed purge would leak. Caching the bytes inside the Worker, behind the check, is safe but saves only R2 reads, which are cheap and fast. So the Worker answers every request itself: it resolves the level, reads the cached bundle reader, and streams from R2.
+- **Downstream caches still help.** Anonymous responses are `public, max-age=31536000, immutable` with the hash as `ETag`, since bytes never change under a hash, so browsers and any proxy in front of a site keep them; signed-in responses are `private`. Making public media private doesn't recall copies already held there, as with any published content, so treat publishing media as publishing it.
+- **Ranges, revalidation, and safety:** single byte ranges (206 and 416) for video seeking, the hash as `ETag` with 304s, `nosniff`, and a sandboxing `Content-Security-Policy`, since an SVG could carry script onto the server's origin, where the consent page lives.
+
+### MCP
+
+- **`read`** rewrites links to media the caller's level sees into absolute URLs, from `publicUrl` or the request's origin, and reading a media path reads its description with the media's metadata.
+- **`search`** indexes descriptions like any file. **`list`** shows a folder's media in its own section, by the media's path, instead of listing descriptions as documents.
+- **`view_media`** returns an image (PNG, JPEG, GIF, or WebP) as MCP image content, with its description. Other types, and images over 3.75 MB (5 MB once base64-encoded, the limit clients such as Claude accept), get the description and metadata only. **Images aren't downscaled** (a change from the original plan): decoding an image in a Worker needs a WebAssembly codec and far more than the free tier's 10 ms of CPU, or a paid image service, and clients downscale images themselves.
+
+### Where It Lives
+
+- **`protocol`:** `BundleMedia`, the hash and MIME type schemas, and `mediaDescriptionPathOf`, the `<path>.md` rule.
+- **`bundler`:** the media type table, description checks and folder defaults, media links in the link check, and `kemian media push` and `pull`.
+- **`core`:** a `MediaStore` interface beside `BundleStore`, `LevelMedia` (one level's media, read by hash), the serving and transfer handlers, and `view_media`.
+- **`cloudflare`:** a `MediaStore` on R2, and the routes.
+
+Out of scope: resizing, format conversion, posters generated from videos, and any other derived files. A video's poster is a separate image with its own description, linked from the video's.
 
 ## Chat Backend
 

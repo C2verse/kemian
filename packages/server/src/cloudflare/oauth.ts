@@ -44,15 +44,26 @@ export const makeOAuthServer = <Env extends object>(options: {
   readonly kemian: Kemian;
   readonly signIn: SignInProvider;
   readonly serveMcp: (request: Request, identity: Identity) => Promise<Response>;
+  /** Path prefix of media served by hash, which takes the same tokens as MCP. */
+  readonly mediaPathPrefix?: string;
+  readonly serveMedia?: (request: Request, identity: Identity) => Promise<Response>;
   readonly fallback: (request: Request, env: Env, context: WorkerContext) => Promise<Response>;
 }): FetchHandler<Env> => {
   const providerOptions: OAuthProviderOptions<Env> = {
-    apiRoute: options.mcpPath,
+    apiRoute:
+      options.mediaPathPrefix === undefined
+        ? options.mcpPath
+        : [options.mcpPath, options.mediaPathPrefix],
     apiHandler: {
       fetch: async (request: Request, _env: Env, context: object) => {
         const identity = readIdentity(Reflect.get(context, 'props'));
         if (identity === undefined)
           return new Response('Invalid token properties', { status: 401 });
+        const { pathname } = new URL(request.url);
+        const isMedia =
+          options.mediaPathPrefix !== undefined && pathname.startsWith(options.mediaPathPrefix);
+        if (isMedia && options.serveMedia !== undefined)
+          return options.serveMedia(request, identity);
         return options.serveMcp(request, identity);
       },
     },
@@ -68,8 +79,10 @@ export const makeOAuthServer = <Env extends object>(options: {
     authorizeEndpoint: OAUTH_PATHS.authorize,
     tokenEndpoint: OAUTH_PATHS.token,
     clientRegistrationEndpoint: OAUTH_PATHS.register,
+    // The whole origin is the resource, so one token covers MCP and media. Clients must ask for the
+    // resource this metadata advertises: the provider refuses one that asks for the MCP URL.
     resourceMetadata: {
-      resource: `${options.origin}${options.mcpPath}`,
+      resource: options.origin,
       authorization_servers: [options.origin],
     },
   };

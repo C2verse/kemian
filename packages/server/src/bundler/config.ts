@@ -1,6 +1,7 @@
 import { Effect, Schema, SchemaIssue } from 'effect';
 
-import { Level } from '../protocol/index.ts';
+import { Level, MediaType } from '../protocol/index.ts';
+import { BUILT_IN_MEDIA_TYPES } from './media-type.ts';
 
 /**
  * File the bundler is about to put into a level's bundle, as seen by {@link KemianConfig.filter}.
@@ -38,6 +39,8 @@ export interface KemianConfig {
     readonly verified?: string;
     /** Frontmatter key of a file's status, e.g. `stable`. Defaults to `status`. */
     readonly status?: string;
+    /** Frontmatter key of the date a media file was captured or made. Defaults to `created`. */
+    readonly created?: string;
     /** Frontmatter keys copied into each file's `meta`. */
     readonly keep?: readonly string[];
   };
@@ -57,6 +60,16 @@ export interface KemianConfig {
      * `{ evolving: 30, stable: 180 }`. Files of other statuses are never due.
      */
     readonly intervals: Readonly<Record<string, number>>;
+  };
+  /** Media files, each described by a Markdown file named after it, e.g. `shot.png.md` for `shot.png`. */
+  readonly media?: {
+    /**
+     * MIME types of extensions beyond the built-in ones, keyed by extension without the dot, e.g.
+     * `{ heic: 'image/heic' }`.
+     */
+    readonly types?: Readonly<Record<string, string>>;
+    /** Size in bytes above which `kemian check` warns about a media file. Defaults to 25 MB. */
+    readonly maxSize?: number;
   };
   /** How `kemian proposals pull` applies proposals from agents. */
   readonly proposals?: {
@@ -85,6 +98,7 @@ export interface ResolvedConfig {
     readonly updated: string;
     readonly verified: string;
     readonly status: string;
+    readonly created: string;
   };
   readonly keep: readonly string[];
   readonly markers: 'keep' | 'strip';
@@ -93,6 +107,11 @@ export interface ResolvedConfig {
   readonly filter: (file: BundleFileCandidate) => boolean;
   readonly url: (file: { readonly level: string; readonly path: string }) => string | undefined;
   readonly reviewIntervals: ReadonlyMap<string, number>;
+  readonly media: {
+    /** MIME type by lowercase extension, built-in types included. */
+    readonly types: ReadonlyMap<string, string>;
+    readonly maxSize: number;
+  };
   readonly proposals: {
     readonly notesFolder: string;
     readonly archivedStatus: string;
@@ -135,6 +154,7 @@ const ConfigData = Schema.Struct({
       updated: Schema.optionalKey(Schema.NonEmptyString),
       verified: Schema.optionalKey(Schema.NonEmptyString),
       status: Schema.optionalKey(Schema.NonEmptyString),
+      created: Schema.optionalKey(Schema.NonEmptyString),
       keep: Schema.optionalKey(Schema.Array(Schema.String)),
     }),
   ),
@@ -147,6 +167,21 @@ const ConfigData = Schema.Struct({
         Schema.String,
         Schema.Int.check(Schema.isBetween({ minimum: 1, maximum: 36_500 })),
       ),
+    }),
+  ),
+  media: Schema.optionalKey(
+    Schema.Struct({
+      types: Schema.optionalKey(
+        Schema.Record(
+          Schema.String,
+          MediaType.check(
+            Schema.makeFilter((type) => !type.startsWith('text/'), {
+              expected: 'a binary type, not text/*',
+            }),
+          ),
+        ),
+      ),
+      maxSize: Schema.optionalKey(Schema.Int.check(Schema.isGreaterThanOrEqualTo(1))),
     }),
   ),
   proposals: Schema.optionalKey(
@@ -164,6 +199,8 @@ const ConfigData = Schema.Struct({
   ),
 });
 const formatIssue = SchemaIssue.makeFormatterDefault();
+const DEFAULT_MAX_MEDIA_SIZE = 25 * 1024 * 1024;
+const MEDIA_EXTENSION = /^(?!md$)[a-z0-9]+$/u;
 
 /**
  * Validates a configuration and applies its defaults.
@@ -177,6 +214,14 @@ export const resolveConfig = (config: unknown): Effect.Effect<ResolvedConfig, In
     const levels = data.levels;
     if (new Set(levels).size !== levels.length) {
       return yield* new InvalidConfigError({ reason: 'levels must be unique' });
+    }
+    const extensionsInvalid = Object.keys(data.media?.types ?? {}).filter(
+      (extension) => !MEDIA_EXTENSION.test(extension),
+    );
+    if (extensionsInvalid.length > 0) {
+      return yield* new InvalidConfigError({
+        reason: `media.types keys must be lowercase extensions without the dot, other than md: ${extensionsInvalid.join(', ')}`,
+      });
     }
     const highest = levels[levels.length - 1] ?? levels[0];
     const defaultVisibility = data.defaultVisibility ?? highest;
@@ -202,6 +247,7 @@ export const resolveConfig = (config: unknown): Effect.Effect<ResolvedConfig, In
         updated: data.frontmatter?.updated ?? 'updated',
         verified: data.frontmatter?.verified ?? 'verified',
         status: data.frontmatter?.status ?? 'status',
+        created: data.frontmatter?.created ?? 'created',
       },
       keep: data.frontmatter?.keep ?? [],
       markers: data.markers ?? 'keep',
@@ -210,6 +256,10 @@ export const resolveConfig = (config: unknown): Effect.Effect<ResolvedConfig, In
       filter,
       url,
       reviewIntervals: new Map(Object.entries(data.review?.intervals ?? {})),
+      media: {
+        types: new Map([...BUILT_IN_MEDIA_TYPES, ...Object.entries(data.media?.types ?? {})]),
+        maxSize: data.media?.maxSize ?? DEFAULT_MAX_MEDIA_SIZE,
+      },
       proposals: {
         notesFolder: data.proposals?.notes ?? 'inbox',
         archivedStatus: data.proposals?.archivedStatus ?? 'archived',

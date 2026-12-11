@@ -120,7 +120,9 @@ export const applyChangesToTree = (
     if (change.text === null) texts.delete(change.path);
     else texts.set(change.path, change.text);
   }
-  return makeSourceTree(Object.fromEntries(texts));
+  const treeChanged = makeSourceTree(Object.fromEntries(texts));
+  const media = [...tree.media].filter(([path]) => treeChanged.markdown.has(`${path}.md`));
+  return { ...treeChanged, media: new Map(media) };
 };
 
 const markupChangesOf = (

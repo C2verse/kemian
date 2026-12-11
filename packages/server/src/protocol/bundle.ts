@@ -82,6 +82,42 @@ export const BundleSearchIndex = Schema.Struct({
 export type BundleSearchIndex = typeof BundleSearchIndex.Type;
 
 /**
+ * Lowercase hexadecimal SHA-256 digest of a media file's bytes.
+ */
+export const Sha256 = Schema.String.check(Schema.isPattern(/^[0-9a-f]{64}$/u)).annotate({
+  identifier: 'Sha256',
+});
+export type Sha256 = typeof Sha256.Type;
+
+/**
+ * MIME type of a media file, e.g. `image/png`, without parameters.
+ */
+export const MediaType = Schema.String.check(
+  Schema.isPattern(/^[a-z0-9][a-z0-9!#$&^_.+-]*\/[a-z0-9][a-z0-9!#$&^_.+-]*$/u),
+).annotate({ identifier: 'MediaType' });
+export type MediaType = typeof MediaType.Type;
+
+/**
+ * Media file a level may see, served by its hash and described by the bundle file at `<path>.md`.
+ */
+export const BundleMedia = Schema.Struct({
+  path: FilePath,
+  sha256: Sha256,
+  type: MediaType,
+  size: Schema.Int.check(Schema.isGreaterThanOrEqualTo(0)),
+  alt: Schema.String,
+  created: Schema.optionalKey(Schema.String.check(Schema.isPattern(CALENDAR_DATE))),
+  credit: Schema.optionalKey(Schema.String),
+  license: Schema.optionalKey(Schema.String),
+}).annotate({ identifier: 'BundleMedia' });
+export type BundleMedia = typeof BundleMedia.Type;
+
+/**
+ * Returns the path of the bundle file that describes a media file.
+ */
+export const mediaDescriptionPathOf = (mediaPath: string): string => `${mediaPath}.md`;
+
+/**
  * Everything one level may see from one build.
  */
 export const Bundle = Schema.Struct({
@@ -101,5 +137,22 @@ export const Bundle = Schema.Struct({
       expected: 'files with unique paths',
     }),
   ),
-}).annotate({ identifier: 'Bundle' });
+  media: Schema.optionalKey(
+    Schema.Array(BundleMedia).check(
+      Schema.makeFilter((media) => isEachUnique(media.map((entry) => entry.path)), {
+        expected: 'media with unique paths',
+      }),
+    ),
+  ),
+})
+  .check(
+    Schema.makeFilter(
+      (bundle) => {
+        const paths = new Set(bundle.files.map((file) => file.path));
+        return (bundle.media ?? []).every((entry) => paths.has(mediaDescriptionPathOf(entry.path)));
+      },
+      { expected: 'media whose description file at <path>.md is in the bundle' },
+    ),
+  )
+  .annotate({ identifier: 'Bundle' });
 export type Bundle = typeof Bundle.Type;

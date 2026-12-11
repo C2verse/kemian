@@ -20,6 +20,7 @@ describe('resolveConfig', () => {
           updated: 'updated',
           verified: 'verified',
           status: 'status',
+          created: 'created',
         },
         markers: 'keep',
         proposals: { notesFolder: 'inbox', archivedStatus: 'archived', obsoleteNotes: 'delete' },
@@ -27,6 +28,34 @@ describe('resolveConfig', () => {
       expect(config.reviewIntervals.size).toBe(0);
       expect(config.filter({ level: 'public', path: 'a.md', frontmatter: {} })).toBe(true);
       expect(config.url({ level: 'public', path: 'a.md' })).toBeUndefined();
+    }),
+  );
+
+  it.effect('reads media options on top of the built-in types', () =>
+    Effect.gen(function* () {
+      const config = yield* resolveConfig({
+        levels: ['public'],
+        media: { types: { heic: 'image/heic' }, maxSize: 1000 },
+      });
+      expect(config.media.maxSize).toBe(1000);
+      expect(config.media.types.get('heic')).toBe('image/heic');
+      expect(config.media.types.get('png')).toBe('image/png');
+      const defaults = yield* resolveConfig({ levels: ['public'] });
+      expect(defaults.media.maxSize).toBe(25 * 1024 * 1024);
+    }),
+  );
+
+  it.effect('rejects text types, the md extension, type parameters, and sizes below 1', () =>
+    Effect.gen(function* () {
+      for (const media of [
+        { types: { txt: 'text/plain' } },
+        { types: { md: 'application/octet-stream' } },
+        { types: { bin: 'application/x; a=b' } },
+        { maxSize: 0 },
+      ]) {
+        const error = yield* Effect.flip(resolveConfig({ levels: ['public'], media }));
+        expect(error._tag).toBe('InvalidConfigError');
+      }
     }),
   );
 

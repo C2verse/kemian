@@ -6,6 +6,9 @@ import {
   type ExtendHook,
   type Identity,
   type Kemian,
+  MEDIA_PATH_PREFIX,
+  MEDIA_STORE_PATH_PREFIX,
+  type MediaOptions,
   type SignInProvider,
 } from '../core/index.ts';
 import type { Level } from '../protocol/index.ts';
@@ -40,6 +43,11 @@ export interface KemianWorkerOptions<Env> {
    * it.
    */
   readonly editing?: EditingOptions;
+  /**
+   * Serves media files at `/media/<sha256>`, e.g. with `store: r2MediaStore(env.BUNDLES)`, and with a `token`, lets
+   * `kemian media push` and `pull` transfer them.
+   */
+  readonly media?: MediaOptions;
   /** Serves requests that aren't for MCP, sign-in, or publishing. Defaults to 404. */
   readonly fallback?: (
     request: Request,
@@ -64,6 +72,13 @@ const CORS_HEADERS = {
   'access-control-allow-headers':
     'authorization, content-type, mcp-protocol-version, mcp-session-id, last-event-id',
   'access-control-expose-headers': 'mcp-session-id, www-authenticate',
+};
+
+const MEDIA_CORS_HEADERS = {
+  'access-control-allow-origin': '*',
+  'access-control-allow-methods': 'GET, HEAD, OPTIONS',
+  'access-control-allow-headers': 'authorization, range, if-none-match',
+  'access-control-expose-headers': 'content-length, content-range, etag, www-authenticate',
 };
 
 interface WorkerInstance<Env> {
@@ -111,6 +126,11 @@ export const kemian = <Env extends object>(
           : options.fallback(fallbackRequest, fallbackEnv, fallbackContext);
 
       if (url.pathname === PUBLISH_PATH) return server.handlePublish(request);
+      if (url.pathname.startsWith(MEDIA_STORE_PATH_PREFIX)) return server.handleMediaStore(request);
+      const isMedia = url.pathname.startsWith(MEDIA_PATH_PREFIX);
+      if (isMedia && !isMediaSignInRequested(request, options)) {
+        return serveMedia(server, request, undefined);
+      }
       if (options.editing !== undefined && PROPOSALS_PATHS.has(url.pathname)) {
         return server.handleProposals(request);
       }
@@ -118,9 +138,8 @@ export const kemian = <Env extends object>(
         return serveMcp(server, request, undefined);
       }
       if (options.signIn === undefined) {
-        return url.pathname === MCP_PATH
-          ? serveMcp(server, request, undefined)
-          : fallback(request, env, context);
+        if (url.pathname === MCP_PATH) return serveMcp(server, request, undefined);
+        return isMedia ? serveMedia(server, request, undefined) : fallback(request, env, context);
       }
 
       const origin = (options.publicUrl ?? url.origin).replace(/\/+$/u, '');
@@ -132,6 +151,8 @@ export const kemian = <Env extends object>(
           kemian: server,
           signIn: options.signIn,
           serveMcp: (mcpRequest, identity) => serveMcp(server, mcpRequest, identity),
+          mediaPathPrefix: MEDIA_PATH_PREFIX,
+          serveMedia: (mediaRequest, identity) => serveMedia(server, mediaRequest, identity),
           fallback,
         });
       instance.oauthServers.set(origin, oauthServer);
@@ -149,6 +170,23 @@ const isSignInRequested = (
   (request.headers.has('authorization') ||
     url.searchParams.has('access') ||
     options.anonymous === false);
+
+const isMediaSignInRequested = (
+  request: Request,
+  options: { readonly anonymous?: Level | false },
+): boolean =>
+  request.method !== 'OPTIONS' &&
+  (request.headers.has('authorization') || options.anonymous === false);
+
+const serveMedia = async (
+  server: Kemian,
+  request: Request,
+  identity: Identity | undefined,
+): Promise<Response> => {
+  if (request.method === 'OPTIONS')
+    return new Response(null, { status: 204, headers: MEDIA_CORS_HEADERS });
+  return withHeaders(await server.handleMedia(request, { identity }), MEDIA_CORS_HEADERS);
+};
 
 const serveMcp = async (
   server: Kemian,

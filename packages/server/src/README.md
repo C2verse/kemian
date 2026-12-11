@@ -26,7 +26,7 @@ flowchart LR
 
 Oxlint enforces the arrows: a module imports another only through its `index.ts`, and only in the directions above. `protocol`, `search`, `core`, and `github` can't import `node:*`, so they run in Workers.
 
-## The Five Flows
+## The Six Flows
 
 Everything the code does is one of these. Each step names the function to read.
 
@@ -88,6 +88,18 @@ editing tool ─▶ ProposalStore (R2) ◀─GET /proposals─ kemian proposals 
 2. [`r2ProposalStore`](cloudflare/proposal-store.r2.ts) keeps each pending proposal as one object, plus a record per identity and day for the limit and retries. The Worker routes `/proposals` to [`handleProposals`](core/kemian.ts), which checks the proposals token.
 3. [`pullProposals`](bundler/proposal-pull.ts) fetches the queue and, for each proposal, [`applyProposal`](bundler/proposal-apply.ts) changes the source (or writes a note when it conflicts), [`reviewChanges`](bundler/proposal-review.ts) builds the bundle set before and after, and [`makeGitHubRepository`](bundler/github-repository.ts) commits, opens the pull request, and posts the `kemian/check` status. It acknowledges each proposal once it's handled.
 
+### 6. Media: Description to Bytes (`bundler` → `core` → `cloudflare`)
+
+```
+kemian media push ─PUT /media-store/<sha256>─▶ MediaStore (R2)
+kemian publish ─▶ /publish checks MediaStore.missing ─▶ BundleStore
+GET /media/<sha256> ─▶ Kemian.handleMedia ─▶ resolveLevel ─▶ LevelMedia ─▶ MediaStore.get
+```
+
+1. [`buildBundleSetFromTree`](bundler/bundle-set-build.ts) treats `x.png.md` as the description of `x.png`: [`checkMediaFields`](bundler/media-description.ts) checks it against the file, and each bundle that holds the description lists the media in `media`.
+2. [`pushMedia`](bundler/media-transfer.ts) uploads what the server lacks and records each hash in its description. [`handlePublish`](core/kemian.ts) refuses a bundle set whose media isn't stored.
+3. [`handleMedia`](core/kemian.ts) serves a hash only if the caller's bundle lists it, through [`LevelMedia`](core/level-media.ts); over MCP, `read` rewrites links with [`rewriteMediaLinks`](core/media-links.ts), and [`view_media`](core/media-tool.ts) returns images.
+
 ## Conventions
 
 - **Effect inside, Promises outside.** Exported entry points that deployers call (`buildBundleSet`, `createKemian`, `kemian()`, `BundleStore`, `githubSignIn`) are plain TypeScript. Effect appears where failures branch: decoding, config, the CLI, and the request handlers in `core/kemian.ts`, which end in `Effect.runPromise`. Pure logic, like the markup parser and the bundle reader, is plain TypeScript.
@@ -98,11 +110,12 @@ editing tool ─▶ ProposalStore (R2) ◀─GET /proposals─ kemian proposals 
 ## Tests
 
 - **Next to the code** as `*.spec.ts`, run in Node: unit tests per file, plus `core/kemian.spec.ts` and `core/editing-tools.spec.ts`, which drive the server through the official MCP client.
-- **Shared test code** in [`../test/`](../test/), outside any module so every module can use it: bundles, the `ProposalStore` contract both stores pass, and a fake GitHub.
+- **Shared test code** in [`../test/`](../test/), outside any module so every module can use it: bundles, media bundles, the `ProposalStore` and `MediaStore` contracts both stores of each pass, and a fake GitHub.
 - **Editing end to end** in [`../test/editing.spec.ts`](../test/editing.spec.ts): an editor proposes through the MCP tools, then the real CLI pulls the proposals over HTTP into pull requests on the fake GitHub.
 - **Packaging** in [`../test/package.spec.ts`](../test/package.spec.ts): builds, packs, and runs the packed package.
 - **End to end** in [`apps/demo/test/`](../../../apps/demo/test/): the Worker in local `workerd`, publishing the fixture with the real CLI, reading it over MCP, and signing in against a fake GitHub.
-- **Leak check**: `bundler/bundler.spec.ts` asserts that no private fact from the fixture appears in its public bundle, search index included.
+- **Leak check**: `bundler/bundler.spec.ts` asserts that no private fact from the fixture appears in its public bundle, search index and media list included; the demo's end-to-end tests check that private media's bytes answer anonymous callers like an unknown hash.
+- **Media end to end** in [`../test/media-transfer.spec.ts`](../test/media-transfer.spec.ts): the real CLI pushes, publishes, and pulls against a local server.
 
 ## Where to Start
 
@@ -114,5 +127,5 @@ editing tool ─▶ ProposalStore (R2) ◀─GET /proposals─ kemian proposals 
    ```
 3. Read [`bundler/markup.ts`](bundler/markup.ts) with [`markup.spec.ts`](bundler/markup.spec.ts) beside it; the tests are the rules by example. Then [`bundle-set-build.ts`](bundler/bundle-set-build.ts).
 4. Read [`core/kemian.ts`](core/kemian.ts), then [`mcp-server.ts`](core/mcp-server.ts) and [`bundle-reader.ts`](core/bundle-reader.ts).
-5. Run the demo (`pnpm exec nx dev demo`), publish the fixture to it (`KEMIAN_PUBLISH_TOKEN=local-publish-token node packages/server/src/bundler/cli.ts publish --url http://localhost:5173` from the fixture folder), and point an MCP client at `/mcp`.
+5. Run the demo (`pnpm exec nx dev demo`), push the fixture's media and publish it (`KEMIAN_MEDIA_TOKEN=local-media-token node ../../packages/server/src/bundler/cli.ts media push --url http://localhost:5173`, then `KEMIAN_PUBLISH_TOKEN=local-publish-token node ../../packages/server/src/bundler/cli.ts publish --url http://localhost:5173`, from the fixture folder), and point an MCP client at `/mcp`.
 6. Read [`cloudflare/worker.ts`](cloudflare/worker.ts), then [`oauth.ts`](cloudflare/oauth.ts) with [`apps/demo/test/sign-in.spec.ts`](../../../apps/demo/test/sign-in.spec.ts), which walks the whole sign-in flow step by step.

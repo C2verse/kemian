@@ -12,6 +12,8 @@ const fixture = fileURLToPath(new URL('../../../fixtures/knowledge-base/', impor
 const cli = fileURLToPath(new URL('../../../packages/server/src/bundler/cli.ts', import.meta.url));
 const publishToken = 'sign-in-publish-token';
 const proposalsToken = 'sign-in-proposals-token';
+const mediaToken = 'sign-in-media-token';
+const privateImageHash = 'ec6564776bf8acc3c284eca380a68d89c2c9baddfe484e92dc2ce05ed639955b';
 const clientRedirect = 'http://127.0.0.1:9/callback';
 
 const base64Url = (bytes: Buffer): string => bytes.toString('base64url');
@@ -102,7 +104,7 @@ const authorizeUrlOf = (options: { readonly clientId: string; readonly verifier:
     code_challenge: s256(options.verifier),
     code_challenge_method: 'S256',
     state: 'client-state',
-    resource: new URL('mcp', baseUrl).href,
+    resource: baseUrl.origin,
   }).toString();
   return authorizeUrl;
 };
@@ -161,7 +163,7 @@ const exchangeCode = async (options: {
       redirect_uri: clientRedirect,
       client_id: options.clientId,
       code_verifier: options.verifier,
-      resource: new URL('mcp', baseUrl).href,
+      resource: baseUrl.origin,
     }),
   });
   expect(response.status).toBe(200);
@@ -233,20 +235,30 @@ beforeAll(async () => {
         secrets: {
           KEMIAN_PUBLISH_TOKEN: publishToken,
           KEMIAN_PROPOSALS_TOKEN: proposalsToken,
+          KEMIAN_MEDIA_TOKEN: mediaToken,
           GITHUB_CLIENT_SECRET: 'client-secret',
         },
       },
     ],
   });
   ({ url: baseUrl } = await harness.listen());
-  await new Promise<void>((resolve, reject) => {
-    execFile(
-      'node',
-      [cli, 'publish', '--url', baseUrl.href],
-      { cwd: fixture, env: { ...process.env, KEMIAN_PUBLISH_TOKEN: publishToken } },
-      (error) => (error === null ? resolve() : reject(error)),
-    );
-  });
+  for (const command of [['media', 'push'], ['publish']]) {
+    await new Promise<void>((resolve, reject) => {
+      execFile(
+        'node',
+        [cli, ...command, '--url', baseUrl.href],
+        {
+          cwd: fixture,
+          env: {
+            ...process.env,
+            KEMIAN_PUBLISH_TOKEN: publishToken,
+            KEMIAN_MEDIA_TOKEN: mediaToken,
+          },
+        },
+        (error) => (error === null ? resolve() : reject(error)),
+      );
+    });
+  }
 });
 
 afterAll(async () => {
@@ -265,7 +277,12 @@ describe('sign-in', () => {
       body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/list', params: {} }),
     });
     expect(response.status).toBe(401);
-    expect(response.headers.get('www-authenticate')).toContain('resource_metadata=');
+    const metadataUrl = /resource_metadata="([^"]+)"/u.exec(
+      response.headers.get('www-authenticate') ?? '',
+    )?.[1];
+    expect(metadataUrl).toBeDefined();
+    const metadata: unknown = await (await fetch(metadataUrl ?? '')).json();
+    expect(metadata).toMatchObject({ resource: baseUrl.origin });
   });
 
   it('keeps serving anonymous callers the public level', async () => {
@@ -335,6 +352,36 @@ describe('sign-in', () => {
   });
 });
 
+describe('media', () => {
+  it('serves private media to a signed-in caller of its level, with the MCP token', async () => {
+    const token = await signInRobin();
+    const signedIn = await fetch(new URL(`media/${privateImageHash}`, baseUrl), {
+      headers: { authorization: `Bearer ${token}` },
+    });
+    expect(signedIn.status).toBe(200);
+    expect(signedIn.headers.get('cache-control')).toBe('private, max-age=31536000, immutable');
+    expect((await signedIn.arrayBuffer()).byteLength).toBe(77);
+    expect((await fetch(new URL(`media/${privateImageHash}`, baseUrl))).status).toBe(404);
+  });
+
+  it('refuses an invalid token instead of falling back to the anonymous level', async () => {
+    const response = await fetch(new URL(`media/${privateImageHash}`, baseUrl), {
+      headers: { authorization: 'Bearer not-a-token' },
+    });
+    expect(response.status).toBe(401);
+  });
+
+  it('shows private media to the private level over MCP', async () => {
+    const client = await connect(await signInRobin());
+    const result = await client.callTool({
+      name: 'view_media',
+      arguments: { path: 'projects/media/atlas-service-map.png' },
+    });
+    expect(result.content.some((part) => Reflect.get(part, 'type') === 'image')).toBe(true);
+    await client.close();
+  });
+});
+
 describe('editing', () => {
   it('gives a signed-in editor the editing tools', async () => {
     const client = await connect(await signInRobin());
@@ -352,6 +399,7 @@ describe('editing', () => {
       'list',
       'read',
       'search',
+      'view_media',
     ]);
     await client.close();
   });

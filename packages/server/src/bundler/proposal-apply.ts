@@ -1,6 +1,6 @@
 import { posix } from 'node:path';
 
-import { parseDocument, stringify } from 'yaml';
+import { stringify } from 'yaml';
 
 import {
   applyTextEdits,
@@ -11,7 +11,7 @@ import {
   type TextEdit,
 } from '../protocol/index.ts';
 import type { ResolvedConfig } from './config.ts';
-import { splitFrontmatter } from './frontmatter.ts';
+import { setFrontmatterKeys, splitFrontmatter } from './frontmatter.ts';
 
 /**
  * Change to one file of the knowledge base: its new text, or `null` to delete it.
@@ -217,7 +217,10 @@ const markVerified = (
   if (existing !== undefined && existing >= options.date) {
     return { _tag: 'Unchanged', reason: `${path} was already verified on ${existing}` };
   }
-  return { _tag: 'Changed', changes: [{ path, text: setFrontmatterKey(text, key, options.date) }] };
+  return {
+    _tag: 'Changed',
+    changes: [{ path, text: setFrontmatterKeys(text, { [key]: options.date }) }],
+  };
 };
 
 const retire = (path: string, text: string, source: ProposalSource): ProposalApplication => {
@@ -236,22 +239,8 @@ const retire = (path: string, text: string, source: ProposalSource): ProposalApp
   }
   return {
     _tag: 'Changed',
-    changes: [{ path, text: setFrontmatterKey(text, key, config.proposals.archivedStatus) }],
+    changes: [{ path, text: setFrontmatterKeys(text, { [key]: config.proposals.archivedStatus }) }],
   };
-};
-
-/**
- * Returns the text with one frontmatter key set, keeping the rest of the frontmatter as written.
- *
- * Expects frontmatter that {@link splitFrontmatter} reads without problems.
- */
-const setFrontmatterKey = (text: string, key: string, value: string): string => {
-  const split = splitFrontmatter(text);
-  if (split.bodyFirstLine === 1) return `---\n${stringify({ [key]: value })}---\n${text}`;
-  const lines = text.split('\n');
-  const document = parseDocument(lines.slice(1, split.bodyFirstLine - 2).join('\n'));
-  document.set(key, value);
-  return `---\n${document.toString()}---\n${split.body}`;
 };
 
 const dateOf = (value: unknown): string | undefined => {

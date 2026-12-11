@@ -1,3 +1,5 @@
+import { createHash } from 'node:crypto';
+
 import { describe, expect, it } from '@effect/vitest';
 import { Effect } from 'effect';
 
@@ -8,7 +10,10 @@ import { makeSourceTree } from './source-tree.ts';
 
 const build = { id: 'build-1', createdAt: '2026-10-25T12:00:00Z' };
 
-const buildFrom = (files: Readonly<Record<string, string>>, config: Partial<KemianConfig> = {}) => {
+const buildFrom = (
+  files: Readonly<Record<string, string | Uint8Array>>,
+  config: Partial<KemianConfig> = {},
+) => {
   const resolved = Effect.runSync(resolveConfig({ levels: ['public', 'private'], ...config }));
   return buildBundleSetFromTree({ tree: makeSourceTree(files), config: resolved, build });
 };
@@ -423,4 +428,235 @@ describe('output', () => {
     expect(bundleOf(result, 'private').highest).toBe(true);
     expect(bundleOf(result, 'public')).not.toHaveProperty('highest');
   });
+});
+
+const describedBy = (fields: string, body = 'What the screenshot shows.') =>
+  `---\n${fields}\n---\n\n${body}\n`;
+
+const mediaIn = (result: ReturnType<typeof buildFrom>, level: string) =>
+  bundleOf(result, level).media ?? [];
+
+describe('media', () => {
+  const png = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 1, 2, 3]);
+  const pngHash = createHash('sha256').update(png).digest('hex');
+  const pushed = `sha256: ${pngHash}\nsize: ${png.byteLength}`;
+  const publicDocs = {
+    'README.md': publicReadme,
+    'index.md': '![The checkout](shots/checkout.png)',
+  };
+
+  it('serves described media to the levels that see its description', () => {
+    const result = buildFrom({
+      ...publicDocs,
+      'shots/checkout.png': png,
+      'shots/checkout.png.md': describedBy(
+        `summary: The checkout <private alt="page">for Quillwork</private>\ncreated: 2026-10-01\ncredit: Robin\nlicense: CC-BY-4.0\n${pushed}`,
+      ),
+    });
+    expect(result.problems).toEqual([]);
+    expect(mediaIn(result, 'public')).toEqual([
+      {
+        path: 'shots/checkout.png',
+        sha256: pngHash,
+        type: 'image/png',
+        size: png.byteLength,
+        alt: 'The checkout page',
+        created: '2026-10-01',
+        credit: 'Robin',
+        license: 'CC-BY-4.0',
+      },
+    ]);
+    expect(fileIn(result, 'public', 'shots/checkout.png.md')?.content).toBe(
+      'What the screenshot shows.',
+    );
+    expect(mediaIn(result, 'private')[0]?.alt).toContain('for Quillwork');
+  });
+
+  it('leaves the media field out when there is no media', () => {
+    expect(bundleOf(buildFrom({ 'a.md': 'a' }), 'private')).not.toHaveProperty('media');
+  });
+
+  it('serves media from its hash when the file is missing locally', () => {
+    const result = buildFrom({
+      ...publicDocs,
+      'shots/checkout.png.md': describedBy(`summary: Checkout\ncreated: 2026-10-01\n${pushed}`),
+    });
+    expect(result.problems).toEqual([]);
+    expect(mediaIn(result, 'public').map((entry) => entry.sha256)).toEqual([pngHash]);
+  });
+
+  it('keeps private media out of lower levels', () => {
+    const result = buildFrom({
+      'README.md': publicReadme,
+      'index.md': '<private>\n\n![Atlas map](shots/atlas.png)\n\n</private>',
+      'shots/atlas.png': png,
+      'shots/atlas.png.md': describedBy(
+        `summary: Atlas map\ncreated: 2026-10-01\nvisibility: private\n${pushed}`,
+      ),
+    });
+    expect(result.problems).toEqual([]);
+    expect(mediaIn(result, 'public')).toEqual([]);
+    expect(pathsIn(result, 'public')).not.toContain('shots/atlas.png.md');
+    expect(mediaIn(result, 'private').map((entry) => entry.path)).toEqual(['shots/atlas.png']);
+  });
+
+  it('reports a link from content a level sees to media it can not see', () => {
+    const result = buildFrom({
+      ...publicDocs,
+      'shots/checkout.png': png,
+      'shots/checkout.png.md': describedBy(
+        `summary: Checkout\ncreated: 2026-10-01\nvisibility: private\n${pushed}`,
+      ),
+    });
+    expect(errorsOf(result).map((problem) => problem.message)).toEqual([
+      'public content links to shots/checkout.png, which only private can see; wrap the link in <private>',
+    ]);
+    expect(pathsIn(result, 'public')).not.toContain('index.md');
+  });
+
+  it('takes defaults from folder READMEs, nearest first', () => {
+    const result = buildFrom({
+      ...publicDocs,
+      'shots/README.md': '---\nmedia:\n  created: 2026-09-01\n  visibility: private\n---\n',
+      'shots/checkout.png': png,
+      'shots/checkout.png.md': describedBy(`summary: Checkout\n${pushed}`),
+      'shots/public/README.md': '---\nmedia:\n  visibility: public\n---\n',
+      'shots/public/checkout.png': png,
+      'shots/public/checkout.png.md': describedBy(`summary: Checkout\n${pushed}`),
+      'other.md': '[a](shots/public/checkout.png)',
+    });
+    expect(mediaIn(result, 'public').map((entry) => [entry.path, entry.created])).toEqual([
+      ['shots/public/checkout.png', '2026-09-01'],
+    ]);
+    expect(errorsOf(result).map((problem) => problem.path)).toEqual(['index.md']);
+  });
+
+  it('makes media private when its folder defaults are in doubt', () => {
+    const result = buildFrom({
+      'README.md': '---\nvisibility: public\nmedia:\n  visibility: nobody\n---\n',
+      'checkout.png': png,
+      'checkout.png.md': describedBy(`summary: Checkout\ncreated: 2026-10-01\n${pushed}`),
+    });
+    expect(errorsOf(result).map((problem) => problem.message)).toEqual([
+      'invalid media.visibility "nobody" (use public, private)',
+    ]);
+    expect(mediaIn(result, 'public')).toEqual([]);
+  });
+
+  it.each([
+    ['without summary', `created: 2026-10-01\n${pushed}`, 'summary is required'],
+    ['without created', `summary: Checkout\n${pushed}`, 'created is required'],
+    [
+      'with a mismatching hash',
+      `summary: Checkout\ncreated: 2026-10-01\nsha256: ${'f'.repeat(64)}\nsize: 7`,
+      "doesn't match its sha256",
+    ],
+    [
+      'with a malformed hash',
+      `summary: Checkout\ncreated: 2026-10-01\nsha256: abc\nsize: 7`,
+      'sha256 must be',
+    ],
+  ])('fails closed on a description %s', (_name, fields, message) => {
+    const result = buildFrom({
+      ...publicDocs,
+      'shots/checkout.png': png,
+      'shots/checkout.png.md': describedBy(fields),
+    });
+    expect(errorsOf(result).some((problem) => problem.message.includes(message))).toBe(true);
+    expect(mediaIn(result, 'public')).toEqual([]);
+    expect(mediaIn(result, 'private')).toEqual([]);
+  });
+
+  it('fails on a description without its media file and without a hash', () => {
+    const result = buildFrom({
+      ...publicDocs,
+      'shots/checkout.png.md': describedBy('summary: Checkout\ncreated: 2026-10-01'),
+    });
+    expect(errorsOf(result).map((problem) => problem.message)).toContain(
+      "shots/checkout.png is missing and there's no sha256 to serve it by; add the file and run `kemian media push`",
+    );
+  });
+
+  it('serves media that is not pushed yet from its local hash, with a warning', () => {
+    const result = buildFrom({
+      ...publicDocs,
+      'shots/checkout.png': png,
+      'shots/checkout.png.md': describedBy('summary: Checkout\ncreated: 2026-10-01'),
+    });
+    expect(errorsOf(result)).toEqual([]);
+    expect(result.problems.map((problem) => problem.message)).toEqual([
+      "shots/checkout.png isn't pushed yet: run `kemian media push` to upload it and record its sha256",
+    ]);
+    expect(mediaIn(result, 'public').map((entry) => entry.sha256)).toEqual([pngHash]);
+  });
+
+  it('warns about undescribed media, unlinked descriptions, and large files', () => {
+    const result = buildFrom(
+      {
+        'README.md': publicReadme,
+        'loose.png': png,
+        'notes.bin': png,
+        'notes.bin.md': 'Not a media type.',
+        'shot.png': png,
+        'shot.png.md': describedBy(`summary: Shot\ncreated: 2026-10-01\n${pushed}`),
+      },
+      { media: { maxSize: 4 } },
+    );
+    expect(errorsOf(result)).toEqual([]);
+    expect(
+      result.problems.map((problem) => `${problem.path}: ${problem.message}`).toSorted(),
+    ).toEqual([
+      'loose.png: no description file loose.png.md, so no level is served it',
+      "notes.bin: notes.bin.md describes it, but its extension isn't a known media type, so it isn't served; add the extension to media.types",
+      'shot.png.md: nothing links to shot.png',
+      'shot.png.md: shot.png is 7 B, over the 4 B limit',
+    ]);
+  });
+
+  it('fails on a link to media without a description file', () => {
+    const result = buildFrom({ ...publicDocs, 'shots/checkout.png': png });
+    expect(errorsOf(result).map((problem) => problem.message)).toEqual([
+      'links to shots/checkout.png, which has no description file shots/checkout.png.md, so no level is served it',
+    ]);
+  });
+
+  it('leaves media out with its description when the config excludes either', () => {
+    const files = {
+      'README.md': publicReadme,
+      'shot.png': png,
+      'shot.png.md': describedBy(`summary: Shot\ncreated: 2026-10-01\n${pushed}`),
+    };
+    for (const exclude of [['*.png'], ['*.png.md']]) {
+      const result = buildFrom(files, { exclude });
+      expect(mediaIn(result, 'private')).toEqual([]);
+      expect(pathsIn(result, 'private')).not.toContain('shot.png.md');
+    }
+  });
+
+  it('leaves media out of a level the filter removes its description from', () => {
+    const result = buildFrom(
+      {
+        'README.md': publicReadme,
+        'shot.png': png,
+        'shot.png.md': describedBy(`summary: Shot\ncreated: 2026-10-01\nstatus: draft\n${pushed}`),
+      },
+      {
+        filter: ({ level, frontmatter }) => level !== 'public' || frontmatter['status'] !== 'draft',
+      },
+    );
+    expect(mediaIn(result, 'public')).toEqual([]);
+    expect(mediaIn(result, 'private')).toHaveLength(1);
+  });
+
+  it.effect('produces bundles with media that pass validation', () =>
+    Effect.gen(function* () {
+      const result = buildFrom({
+        ...publicDocs,
+        'shots/checkout.png': png,
+        'shots/checkout.png.md': describedBy(`summary: Checkout\ncreated: 2026-10-01\n${pushed}`),
+      });
+      const decoded = yield* decodeBundleSet(JSON.parse(JSON.stringify(result.bundleSet)));
+      expect(decoded).toEqual(result.bundleSet);
+    }),
+  );
 });

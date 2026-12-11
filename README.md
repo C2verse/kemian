@@ -4,16 +4,16 @@ Serve one Markdown knowledge base to different audiences over MCP. Private conte
 
 The name is 刻面 (_kèmiàn_), the gemology term for "facet": one body of knowledge, a different face for each viewer.
 
-**Status:** the MVP works. The demo is deployed on Cloudflare and tested at both levels with Claude web and Claude Code, and the first real deployment is live. Editing, where agents propose changes that land as pull requests, runs on the demo and isn't enabled on the first deployment yet. Progress, next steps, open questions, and known gaps are in the [roadmap](docs/roadmap.md).
+**Status:** the MVP works. The demo is deployed on Cloudflare and tested at both levels with Claude web and Claude Code, and the first real deployment is live. Editing, where agents propose changes that land as pull requests, runs on the demo and isn't enabled on the first deployment yet. Media (images, videos, and other files, each described by a Markdown file beside it) is implemented and tested locally, not yet deployed. Progress, next steps, open questions, and known gaps are in the [roadmap](docs/roadmap.md).
 
 ## Architecture
 
 ```mermaid
 flowchart LR
-  KB["Knowledge base<br/>Markdown + privacy markup"]
-  CLI["kemian CLI<br/>check · build · publish · proposals pull"]
-  W["Kemian Worker<br/>/publish · /mcp · /proposals · sign-in"]
-  R2[("R2<br/>one bundle per level<br/>+ proposal queue")]
+  KB["Knowledge base<br/>Markdown + privacy markup<br/>+ described media"]
+  CLI["kemian CLI<br/>check · build · publish · media · proposals pull"]
+  W["Kemian Worker<br/>/publish · /mcp · /media · /proposals · sign-in"]
+  R2[("R2<br/>one bundle per level<br/>+ media by hash + proposal queue")]
   C["MCP clients<br/>Claude, chat widgets, …"]
   GH["GitHub<br/>identity only"]
   KB --> CLI -->|"bundle set + token"| W --> R2
@@ -32,6 +32,7 @@ Terms used across the codebase, each defined in full where it's owned:
 - **Level**: a named access level, such as `public`. Levels are an ordered list; each sees what the levels below it see. See [`protocol`](packages/server/src/protocol/README.md).
 - **Privacy markup**: frontmatter `visibility` and tags named after levels that say what each level may see. See the [spec](docs/privacy-markup.md).
 - **Bundle**: everything one level may see from one build, already redacted. **Bundle set**: every level's bundle from one build, published and replaced together. See [`protocol`](packages/server/src/protocol/README.md).
+- **Media**: a binary file such as a screenshot, described by a Markdown file named after it (`shot.png.md`), stored by hash, and served only to the levels that see its description. See the [spec](docs/privacy-markup.md#media) and [`core`](packages/server/src/core/README.md).
 - **Search index**: a prebuilt index of one bundle's files, shipped inside it. See [`search`](packages/server/src/search/README.md).
 - **Identity**: who a caller is, like `github:12345`, mapped to a level by configuration. **Sign-in provider**: what establishes an identity. See [`core`](packages/server/src/core/README.md).
 - **Proposal**: a change an editor's agent suggests through the editing tools, such as a note or an edit, queued by the server until `kemian proposals pull` turns it into a pull request. **Editor**: an identity allowed to propose, at the highest level. See [`core`](packages/server/src/core/README.md) and [`bundler`](packages/server/src/bundler/README.md).

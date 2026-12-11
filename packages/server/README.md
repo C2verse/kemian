@@ -6,15 +6,15 @@ Serve one Markdown knowledge base to different audiences over MCP. Mark private 
 
 Everything ships in this package for now, as separate entry points:
 
-| Entry point                 | What it's for                                                        |
-| --------------------------- | -------------------------------------------------------------------- |
-| `kemian` (CLI)              | Check the markup, build and publish bundles, pull agents' proposals  |
-| `@kemian/server/bundler`    | `defineConfig` and the bundler's Promise API                         |
-| `@kemian/server/cloudflare` | The Cloudflare Worker: MCP, publishing, sign-in, and an R2 store     |
-| `@kemian/server/github`     | GitHub sign-in for levels above the anonymous one                    |
-| `@kemian/server/core`       | Platform-neutral server logic, to host Kemian somewhere else         |
-| `@kemian/server/protocol`   | The bundle schema; JSON Schema files are in `@kemian/server/schema/` |
-| `@kemian/server/search`     | The prebuilt search index, for bundlers other than Kemian's          |
+| Entry point                 | What it's for                                                                       |
+| --------------------------- | ----------------------------------------------------------------------------------- |
+| `kemian` (CLI)              | Check the markup, build and publish bundles, transfer media, pull agents' proposals |
+| `@kemian/server/bundler`    | `defineConfig` and the bundler's Promise API                                        |
+| `@kemian/server/cloudflare` | The Cloudflare Worker: MCP, publishing, sign-in, and an R2 store                    |
+| `@kemian/server/github`     | GitHub sign-in for levels above the anonymous one                                   |
+| `@kemian/server/core`       | Platform-neutral server logic, to host Kemian somewhere else                        |
+| `@kemian/server/protocol`   | The bundle schema; JSON Schema files are in `@kemian/server/schema/`                |
+| `@kemian/server/search`     | The prebuilt search index, for bundlers other than Kemian's                         |
 
 ## 1. Mark Up the Knowledge Base
 
@@ -84,9 +84,40 @@ The Worker needs an R2 bucket bound as `BUNDLES`, a KV namespace bound as `OAUTH
 - Public: add `https://<your worker>/mcp` as a remote MCP server. No login needed.
 - Private: add `https://<your worker>/mcp?access=private`. The client starts a GitHub login, and only identities listed under a level get in.
 
-The server offers `list`, `read`, and `search` tools, and each level's instructions.
+The server offers `list`, `read`, and `search` tools, and each level's instructions, plus `view_media` when the level has media.
 
-## 5. Let Agents Propose Changes (Optional)
+## 5. Add Media (Optional)
+
+Give each image, video, or other file a Markdown file named after it, beside it. For `projects/media/checkout.png`, write `projects/media/checkout.png.md`:
+
+```markdown
+---
+summary: The checkout page with a coupon applied
+created: 2026-10-01
+visibility: public
+---
+
+What the screenshot shows, for agents and search.
+```
+
+Link to the file itself, e.g. `![The checkout](media/checkout.png)`. A level gets a file only if it sees its description, so a link from public content to private media fails `kemian check`. A folder's `README.md` can set defaults under `media:`, e.g. `media: { created: 2026-10-01, license: CC-BY-4.0 }`. The [spec](https://github.com/C2verse/kemian/blob/HEAD/docs/privacy-markup.md#media) has the details.
+
+Keep the bytes out of Git with your knowledge base's `.gitignore` (e.g. `*.png`, `*.mp4`); Kemian still reads them. Store them on the Worker, in the same R2 bucket:
+
+```ts
+import { kemian, r2BundleStore, r2MediaStore } from '@kemian/server/cloudflare';
+
+export default kemian((env: Env) => ({
+  // …as above
+  media: { store: r2MediaStore(env.BUNDLES), token: env.KEMIAN_MEDIA_TOKEN },
+}));
+```
+
+Then, where the files are, run `KEMIAN_MEDIA_TOKEN=… npx kemian media push --url https://<your worker>`. It uploads the files the server lacks and records each one's `sha256` and `size` in its description; commit those. `kemian publish` needs neither the files nor the media token: the server refuses a build whose media it doesn't have. On a new clone, `kemian media pull` downloads the files.
+
+Media is served at `https://<your worker>/media/<sha256>`, only to levels that may see it; public media is cacheable forever. `read` turns links to media into those URLs.
+
+## 6. Let Agents Propose Changes (Optional)
 
 Editors, signed in at the highest level, also get four tools: `note` files a finding in the inbox, `propose_edit` replaces exact snippets of a file, and `list_stale` and `resolve_stale` quiz the author on files due for review. Nothing changes until the author merges a pull request.
 

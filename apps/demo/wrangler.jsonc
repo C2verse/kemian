@@ -12,7 +12,12 @@
     "EDITOR_IDENTITIES": "github:63489409",
   },
   "secrets": {
-    "required": ["KEMIAN_PUBLISH_TOKEN", "KEMIAN_PROPOSALS_TOKEN", "GITHUB_CLIENT_SECRET"],
+    "required": [
+      "KEMIAN_PUBLISH_TOKEN",
+      "KEMIAN_PROPOSALS_TOKEN",
+      "KEMIAN_MEDIA_TOKEN",
+      "GITHUB_CLIENT_SECRET",
+    ],
   },
   "r2_buckets": [
     {

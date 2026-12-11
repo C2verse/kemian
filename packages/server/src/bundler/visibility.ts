@@ -8,8 +8,8 @@ import type { SourceTree } from './source-tree.ts';
 /**
  * Resolver of the level that files and folders are visible to.
  *
- * A file's own frontmatter wins, then its folder's `README.md`, then the parent folders', then the default.
- * Invalid or unreadable declarations resolve to the highest level.
+ * A file's own frontmatter wins, then a default for the file from `defaultOfFile`, then its folder's `README.md`, then
+ * the parent folders', then the default. Invalid or unreadable declarations resolve to the highest level.
  */
 export class VisibilityResolver {
   readonly #folders = new Map<string, Level>();
@@ -18,6 +18,7 @@ export class VisibilityResolver {
   readonly #defaultVisibility: Level;
   readonly #key: string;
   readonly #frontmatterOf: (path: string) => FrontmatterSplit;
+  readonly #defaultOfFile: (path: string) => Level | undefined;
   readonly #problems: ProblemCollector;
 
   constructor(options: {
@@ -26,6 +27,7 @@ export class VisibilityResolver {
     readonly defaultVisibility: Level;
     readonly key: string;
     readonly frontmatterOf: (path: string) => FrontmatterSplit;
+    readonly defaultOfFile?: (path: string) => Level | undefined;
     readonly problems: ProblemCollector;
   }) {
     this.#tree = options.tree;
@@ -33,6 +35,7 @@ export class VisibilityResolver {
     this.#defaultVisibility = options.defaultVisibility;
     this.#key = options.key;
     this.#frontmatterOf = options.frontmatterOf;
+    this.#defaultOfFile = options.defaultOfFile ?? (() => undefined);
     this.#problems = options.problems;
   }
 
@@ -41,7 +44,7 @@ export class VisibilityResolver {
    */
   ofFile(path: string): Level {
     const declared = this.#tree.markdown.has(path) ? this.#declaredIn(path) : undefined;
-    return declared ?? this.ofFolder(parentFolderOf(path));
+    return declared ?? this.#defaultOfFile(path) ?? this.ofFolder(parentFolderOf(path));
   }
 
   /**

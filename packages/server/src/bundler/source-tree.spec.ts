@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
@@ -25,10 +26,35 @@ const readFiles = (files: Readonly<Record<string, string>>) =>
   Effect.gen(function* () {
     const root = yield* withFolder(files);
     const tree = yield* readSourceTree(root);
-    return { files: [...tree.files].toSorted(), folders: [...tree.folders].toSorted() };
+    return {
+      files: [...tree.files].toSorted(),
+      folders: [...tree.folders].toSorted(),
+      media: Object.fromEntries(tree.media),
+    };
   }).pipe(Effect.scoped, Effect.provide(NodeServices.layer));
 
 describe('readSourceTree', () => {
+  it.effect('reads ignored media files that have a description, and hashes them', () =>
+    Effect.gen(function* () {
+      const tree = yield* readFiles({
+        '.gitignore': '*.png\n*.mp4\nprivate/\n',
+        'shot.png': 'png bytes',
+        'shot.png.md': 'A shot.',
+        'loose.png': 'png bytes',
+        'video.mp4': 'mp4 bytes',
+        'private/x.png': 'png bytes',
+        'private/x.png.md': 'Hidden folder.',
+      });
+      expect(tree.files).toEqual(['shot.png', 'shot.png.md']);
+      expect(tree.media).toEqual({
+        'shot.png': {
+          sha256: createHash('sha256').update('png bytes').digest('hex'),
+          size: 9,
+        },
+      });
+    }),
+  );
+
   it.effect('skips dot files, node_modules, and what the root .gitignore ignores', () =>
     Effect.gen(function* () {
       const tree = yield* readFiles({

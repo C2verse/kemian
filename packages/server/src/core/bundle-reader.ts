@@ -1,4 +1,9 @@
-import type { Bundle, BundleFile } from '../protocol/index.ts';
+import {
+  type Bundle,
+  type BundleFile,
+  type BundleMedia,
+  mediaDescriptionPathOf,
+} from '../protocol/index.ts';
 import { loadSearchIndex, type SearchIndex } from '../search/index.ts';
 
 /**
@@ -11,7 +16,8 @@ export type FolderEntry =
       readonly path: string;
       readonly title?: string;
       readonly summary?: string;
-    };
+    }
+  | { readonly kind: 'media'; readonly path: string; readonly media: BundleMedia };
 
 /**
  * Search result with a snippet of the matching content.
@@ -30,6 +36,9 @@ const SNIPPET_RADIUS = 100;
 export class BundleReader {
   readonly #filesByPath: ReadonlyMap<string, BundleFile>;
   readonly #folderSummaries: ReadonlyMap<string, string | undefined>;
+  readonly #mediaByPath: ReadonlyMap<string, BundleMedia>;
+  readonly #mediaByDescriptionPath: ReadonlyMap<string, BundleMedia>;
+  readonly #mediaByHash: ReadonlyMap<string, BundleMedia>;
   #index: SearchIndex | undefined;
 
   readonly bundle: Bundle;
@@ -43,10 +52,19 @@ export class BundleReader {
     }
     for (const folder of bundle.folders) folders.set(folder.path, folder.summary);
     this.#folderSummaries = folders;
+    const media = bundle.media ?? [];
+    this.#mediaByPath = new Map(media.map((entry) => [entry.path, entry]));
+    this.#mediaByDescriptionPath = new Map(
+      media.map((entry) => [mediaDescriptionPathOf(entry.path), entry]),
+    );
+    this.#mediaByHash = new Map(media.toReversed().map((entry) => [entry.sha256, entry]));
   }
 
   /**
-   * Returns the entries directly inside a folder, folders first, or `undefined` when the folder doesn't exist.
+   * Returns the entries directly inside a folder, folders first, then files, then media, or `undefined` when the
+   * folder doesn't exist.
+   *
+   * Media is listed by its own path; the files describing it aren't listed as files.
    */
   list(folderPath: string): FolderEntry[] | undefined {
     const folder = normalizePath(folderPath);
@@ -59,14 +77,19 @@ export class BundleReader {
         ...(summary === undefined ? {} : { summary }),
       }));
     const files = this.bundle.files
-      .filter((file) => parentOf(file.path) === folder)
+      .filter(
+        (file) => parentOf(file.path) === folder && !this.#mediaByDescriptionPath.has(file.path),
+      )
       .map((file): FolderEntry => ({
         kind: 'file',
         path: file.path,
         ...(file.title === undefined ? {} : { title: file.title }),
         ...(file.summary === undefined ? {} : { summary: file.summary }),
       }));
-    return [...folders.toSorted(byPath), ...files.toSorted(byPath)];
+    const media = (this.bundle.media ?? [])
+      .filter((entry) => parentOf(entry.path) === folder)
+      .map((entry): FolderEntry => ({ kind: 'media', path: entry.path, media: entry }));
+    return [...folders.toSorted(byPath), ...files.toSorted(byPath), ...media.toSorted(byPath)];
   }
 
   /**
@@ -80,14 +103,36 @@ export class BundleReader {
    * Returns whether a path names a file in the bundle.
    */
   isFile(path: string): boolean {
-    return this.#filesByPath.has(normalizePath(path));
+    const normalized = normalizePath(path);
+    return this.#filesByPath.has(normalized) || this.#mediaByPath.has(normalized);
   }
 
   /**
    * Returns a file by path, or `undefined` when the bundle doesn't contain it.
+   *
+   * A media file's path reads as the file describing it.
    */
   read(path: string): BundleFile | undefined {
-    return this.#filesByPath.get(normalizePath(path));
+    const normalized = normalizePath(path);
+    const media = this.#mediaByPath.get(normalized);
+    return this.#filesByPath.get(
+      media === undefined ? normalized : mediaDescriptionPathOf(media.path),
+    );
+  }
+
+  /**
+   * Returns a media file by its path or its description's path, or `undefined` when the bundle doesn't list it.
+   */
+  media(path: string): BundleMedia | undefined {
+    const normalized = normalizePath(path);
+    return this.#mediaByPath.get(normalized) ?? this.#mediaByDescriptionPath.get(normalized);
+  }
+
+  /**
+   * Returns a media file by its hash, or `undefined` when the bundle doesn't list it.
+   */
+  mediaByHash(sha256: string): BundleMedia | undefined {
+    return this.#mediaByHash.get(sha256);
   }
 
   /**

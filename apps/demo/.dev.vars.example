@@ -1,3 +1,4 @@
 KEMIAN_PUBLISH_TOKEN=local-publish-token
 KEMIAN_PROPOSALS_TOKEN=local-proposals-token
+KEMIAN_MEDIA_TOKEN=local-media-token
 GITHUB_CLIENT_SECRET=

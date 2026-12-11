@@ -7,6 +7,7 @@ visibility: public
 # Projects
 
 - [lantern.md](lantern.md): a language server for configuration files.
+- [media/](media/README.md): screenshots of my projects.
 
 <private>
 

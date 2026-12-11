@@ -13,6 +13,8 @@ A language server that gives YAML and TOML configuration files completion, valid
 
 ## How it works
 
+![Lantern suggesting keys in a deployment file](media/lantern-completion.png)
+
 Lantern maps each configuration file to a schema, then resolves references across files. A config entry looks like this:
 
 ```yaml

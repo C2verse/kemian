@@ -1,20 +1,23 @@
 import { posix } from 'node:path';
 
-import picomatch from 'picomatch';
-
-import type {
-  BuildInfo,
-  Bundle,
-  BundleFile,
-  BundleFolder,
-  BundleSet,
-  Level,
+import {
+  type BuildInfo,
+  type Bundle,
+  type BundleFile,
+  type BundleFolder,
+  type BundleMedia,
+  type BundleSet,
+  type Level,
+  mediaDescriptionPathOf,
 } from '../protocol/index.ts';
 import { buildSearchIndex } from '../search/index.ts';
 import type { ResolvedConfig } from './config.ts';
 import { type FrontmatterSplit, splitFrontmatter } from './frontmatter.ts';
 import { extractHeading1, extractLinkTargets } from './markdown.ts';
 import { type MarkupDocument, parseMarkup, renderMarkup } from './markup.ts';
+import { checkMediaFields, type MediaFields, MediaDefaultsResolver } from './media-description.ts';
+import { describedMediaPathOf, mediaTypeOf } from './media-type.ts';
+import { makeSourcePathMatcher } from './path-match.ts';
 import { type Problem, ProblemCollector } from './problem.ts';
 import type { SourceTree } from './source-tree.ts';
 import { parentFolderOf, VisibilityResolver } from './visibility.ts';
@@ -41,10 +44,18 @@ export const buildBundleSetFromTree = (options: {
 interface SourceDocument {
   readonly path: string;
   readonly split: FrontmatterSplit;
+  /** The frontmatter, with folder defaults filled in for a description file. */
+  readonly frontmatter: Readonly<Record<string, unknown>>;
   readonly markup: MarkupDocument;
   readonly summary: MarkupDocument | undefined;
   readonly title: MarkupDocument | undefined;
   readonly visibility: Level;
+  readonly media: MediaDescription | undefined;
+}
+
+interface MediaDescription extends MediaFields {
+  readonly credit: MarkupDocument | undefined;
+  readonly license: MarkupDocument | undefined;
 }
 
 const DATE = /^\d{4}-\d{2}-\d{2}$/u;
@@ -59,8 +70,11 @@ class BundleSetBuilder {
   readonly #filterResults = new Map<string, boolean>();
   readonly #documents = new Map<string, SourceDocument>();
   readonly #pathsWithOwnErrors = new Set<string>();
+  readonly #pathsLinked = new Set<string>();
+  readonly #mediaDefaults: MediaDefaultsResolver;
   readonly #visibility: VisibilityResolver;
   readonly #isIncluded: (path: string) => boolean;
+  readonly #isExcluded: (path: string) => boolean;
 
   constructor(options: {
     readonly tree: SourceTree;
@@ -70,15 +84,26 @@ class BundleSetBuilder {
     this.#tree = options.tree;
     this.#config = options.config;
     this.#buildInfo = options.build;
+    this.#mediaDefaults = new MediaDefaultsResolver({
+      levels: this.#config.levels,
+      visibilityKey: this.#config.frontmatterKeys.visibility,
+      hasMarkdown: (path) => this.#tree.markdown.has(path),
+      frontmatterOf: (path) => this.#splitOf(path),
+      problems: this.#problems,
+    });
     this.#visibility = new VisibilityResolver({
       tree: this.#tree,
       levels: this.#config.levels,
       defaultVisibility: this.#config.defaultVisibility,
       key: this.#config.frontmatterKeys.visibility,
       frontmatterOf: (path) => this.#splitOf(path),
+      defaultOfFile: (path) =>
+        this.#mediaPathOf(path) === undefined ? undefined : this.#mediaDefaults.visibilityOf(path),
       problems: this.#problems,
     });
-    this.#isIncluded = makePathMatcher(this.#config);
+    const matcher = makeSourcePathMatcher(this.#config);
+    this.#isExcluded = matcher.isExcluded;
+    this.#isIncluded = matcher.isIncluded;
   }
 
   build(): BundleSetBuildResult {
@@ -91,6 +116,8 @@ class BundleSetBuilder {
       if (this.#problems.hasErrorsIn(document.path)) this.#pathsWithOwnErrors.add(document.path);
     }
     for (const document of documents) this.#checkLinks(document);
+    this.#reportUnlinkedMedia(documents);
+    this.#reportUndescribedMedia();
 
     const [lowest, ...rest] = this.#config.levels;
     if (lowest === undefined) throw new Error('unexpected config without levels');
@@ -117,14 +144,59 @@ class BundleSetBuilder {
     for (const problem of markup.problems) this.#problems.add({ path, ...problem });
 
     const keys = this.#config.frontmatterKeys;
+    const mediaPath = this.#mediaPathOf(path);
+    const frontmatter =
+      mediaPath === undefined || split.problem !== undefined
+        ? split.frontmatter
+        : this.#mediaDefaults.frontmatterOf(path);
     return {
       path,
       split,
+      frontmatter,
       markup,
-      summary: this.#parseInlineField(path, split.frontmatter, keys.summary),
-      title: this.#parseInlineField(path, split.frontmatter, keys.title),
+      summary: this.#parseInlineField(path, frontmatter, keys.summary),
+      title: this.#parseInlineField(path, frontmatter, keys.title),
       visibility: this.#visibility.ofFile(path),
+      media:
+        mediaPath === undefined || split.problem !== undefined
+          ? undefined
+          : this.#analyzeMedia(path, { mediaPath, frontmatter }),
     };
+  }
+
+  #analyzeMedia(
+    path: string,
+    options: {
+      readonly mediaPath: string;
+      readonly frontmatter: Readonly<Record<string, unknown>>;
+    },
+  ): MediaDescription {
+    const { mediaPath, frontmatter } = options;
+    const type = mediaTypeOf(mediaPath, this.#config.media.types);
+    if (type === undefined) throw new Error(`unexpected media path without a type: ${mediaPath}`);
+    const fields = checkMediaFields({
+      path,
+      mediaPath,
+      type,
+      frontmatter,
+      keys: this.#config.frontmatterKeys,
+      local: this.#tree.media.get(mediaPath),
+      maxSize: this.#config.media.maxSize,
+      problems: this.#problems,
+    });
+    return {
+      ...fields,
+      credit: this.#parseInlineField(path, frontmatter, 'credit'),
+      license: this.#parseInlineField(path, frontmatter, 'license'),
+    };
+  }
+
+  #mediaPathOf(path: string): string | undefined {
+    return describedMediaPathOf(path, this.#config.media.types);
+  }
+
+  #isMediaFile(path: string): boolean {
+    return !path.endsWith('.md') && mediaTypeOf(path, this.#config.media.types) !== undefined;
   }
 
   #parseInlineField(
@@ -177,6 +249,11 @@ class BundleSetBuilder {
       });
       return;
     }
+    this.#pathsLinked.add(resolved);
+    if (this.#isMediaFile(resolved)) {
+      this.#checkLinkToMedia(path, { target, mediaPath: resolved, level });
+      return;
+    }
     const targetVisibility = this.#visibility.ofPath(resolved);
     if (targetVisibility === undefined) {
       this.#problems.add({ path, severity: 'warning', message: `broken link: ${target}` });
@@ -217,10 +294,98 @@ class BundleSetBuilder {
     });
   }
 
+  #checkLinkToMedia(
+    path: string,
+    options: { readonly target: string; readonly mediaPath: string; readonly level: Level },
+  ): void {
+    const { target, mediaPath, level } = options;
+    const descriptionPath = mediaDescriptionPathOf(mediaPath);
+    if (!this.#tree.markdown.has(descriptionPath)) {
+      if (!this.#tree.files.has(mediaPath)) {
+        this.#problems.add({ path, severity: 'warning', message: `broken link: ${target}` });
+        return;
+      }
+      this.#problems.add({
+        path,
+        severity: 'error',
+        message: `links to ${mediaPath}, which has no description file ${descriptionPath}, so no level is served it`,
+      });
+      return;
+    }
+    const description = this.#documents.get(descriptionPath);
+    if (description === undefined) {
+      this.#problems.add({
+        path,
+        severity: 'warning',
+        message: `link points to ${mediaPath}, which the config excludes`,
+      });
+      return;
+    }
+    if (this.#pathsWithOwnErrors.has(descriptionPath)) {
+      this.#problems.add({
+        path,
+        severity: 'error',
+        message: `${level} content links to ${mediaPath}, which isn't served while ${descriptionPath} has errors; fix them first`,
+      });
+      return;
+    }
+    if (!this.#isVisible(description.visibility, level)) {
+      this.#problems.add({
+        path,
+        severity: 'error',
+        message: `${level} content links to ${mediaPath}, which only ${description.visibility} can see; wrap the link in <${description.visibility}>`,
+      });
+      return;
+    }
+    if (this.#passesFilter(description, level)) return;
+    this.#problems.add({
+      path,
+      severity: 'error',
+      message: `${level} content links to ${mediaPath}, which the filter leaves out of ${level}`,
+    });
+  }
+
+  #reportUnlinkedMedia(documents: readonly SourceDocument[]): void {
+    for (const document of documents) {
+      if (document.media === undefined) continue;
+      if (this.#pathsLinked.has(document.media.mediaPath) || this.#pathsLinked.has(document.path))
+        continue;
+      this.#problems.add({
+        path: document.path,
+        severity: 'warning',
+        message: `nothing links to ${document.media.mediaPath}`,
+      });
+    }
+  }
+
+  #reportUndescribedMedia(): void {
+    for (const path of this.#tree.files) {
+      if (path.endsWith('.md') || this.#isExcluded(path)) continue;
+      const descriptionPath = mediaDescriptionPathOf(path);
+      const isDescribed = this.#tree.markdown.has(descriptionPath);
+      if (this.#isMediaFile(path) && !isDescribed) {
+        this.#problems.add({
+          path,
+          severity: 'warning',
+          message: `no description file ${descriptionPath}, so no level is served it`,
+        });
+      } else if (!this.#isMediaFile(path) && isDescribed) {
+        this.#problems.add({
+          path,
+          severity: 'warning',
+          message: `${descriptionPath} describes it, but its extension isn't a known media type, so it isn't served; add the extension to media.types`,
+        });
+      }
+    }
+  }
+
   #bundleFor(level: Level, documents: readonly SourceDocument[]): Bundle {
-    const files = documents
-      .filter((document) => this.#isInBundle(document, level))
-      .map((document) => this.#fileFor(document, level));
+    const documentsInBundle = documents.filter((document) => this.#isInBundle(document, level));
+    const files = documentsInBundle.map((document) => this.#fileFor(document, level));
+    const media = documentsInBundle.flatMap((document, index) => {
+      const entry = this.#mediaEntryFor(document, { level, file: files[index] });
+      return entry === undefined ? [] : [entry];
+    });
     const instructions = this.#instructionsFor(level);
     return {
       protocol: 1,
@@ -231,6 +396,29 @@ class BundleSetBuilder {
       ...(this.#config.searchIndex ? { search: buildSearchIndex(files) } : {}),
       folders: this.#foldersFor(files),
       files,
+      ...(media.length === 0 ? {} : { media }),
+    };
+  }
+
+  #mediaEntryFor(
+    document: SourceDocument,
+    options: { readonly level: Level; readonly file: BundleFile | undefined },
+  ): BundleMedia | undefined {
+    const { media } = document;
+    if (media === undefined || options.file === undefined) return undefined;
+    if (this.#problems.hasErrorsIn(document.path)) return undefined;
+    if (media.sha256 === undefined || media.size === undefined) return undefined;
+    const credit = this.#renderInline(media.credit, options.level);
+    const license = this.#renderInline(media.license, options.level);
+    return {
+      path: media.mediaPath,
+      sha256: media.sha256,
+      type: media.type,
+      size: media.size,
+      alt: options.file.summary ?? '',
+      ...(media.created === undefined ? {} : { created: media.created }),
+      ...(credit === undefined ? {} : { credit }),
+      ...(license === undefined ? {} : { license }),
     };
   }
 
@@ -254,7 +442,7 @@ class BundleSetBuilder {
       const result: unknown = this.#config.filter({
         level,
         path: document.path,
-        frontmatter: document.split.frontmatter,
+        frontmatter: document.frontmatter,
       });
       return result === true;
     } catch (error) {
@@ -268,18 +456,18 @@ class BundleSetBuilder {
   }
 
   #fileFor(document: SourceDocument, level: Level): BundleFile {
-    const { path, split } = document;
+    const { path, split, frontmatter } = document;
     const hasErrors = this.#problems.hasErrorsIn(path);
     const content = trimBlankLines(hasErrors ? split.body : this.#render(document.markup, level));
     const title = hasErrors ? undefined : this.#renderInline(document.title, level);
     const summary = hasErrors ? undefined : this.#renderInline(document.summary, level);
-    const updated = this.#dateOf(path, split.frontmatter, this.#config.frontmatterKeys.updated);
-    const verified = this.#dateOf(path, split.frontmatter, this.#config.frontmatterKeys.verified);
+    const updated = this.#dateOf(path, frontmatter, this.#config.frontmatterKeys.updated);
+    const verified = this.#dateOf(path, frontmatter, this.#config.frontmatterKeys.verified);
     const reviewDue = this.#isHighest(level)
-      ? this.#reviewDueOf(split.frontmatter, verified ?? updated)
+      ? this.#reviewDueOf(frontmatter, verified ?? updated)
       : undefined;
     const url = this.#urlOf(path, level);
-    const meta = this.#metaOf(path, split.frontmatter);
+    const meta = this.#metaOf(path, frontmatter);
     const heading = title ?? extractHeading1(content);
     return {
       path,
@@ -454,22 +642,6 @@ const isJsonValue = (value: unknown): value is JsonValue => {
     return Object.values(value).every(isJsonValue);
   }
   return false;
-};
-
-const makePathMatcher = (config: ResolvedConfig): ((path: string) => boolean) => {
-  const isIncluded = picomatch([...config.include], { dot: true });
-  const exclusions = config.exclude.map((pattern) => {
-    const isNegated = pattern.startsWith('!');
-    return { isNegated, matches: picomatch(isNegated ? pattern.slice(1) : pattern, { dot: true }) };
-  });
-  return (path) => {
-    if (!isIncluded(path)) return false;
-    let isExcluded = false;
-    for (const exclusion of exclusions) {
-      if (exclusion.matches(path)) isExcluded = !exclusion.isNegated;
-    }
-    return !isExcluded;
-  };
 };
 
 const addDaysTo = (date: string, days: number): string => {

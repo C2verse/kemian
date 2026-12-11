@@ -7,6 +7,12 @@ import packageJson from '../../package.json' with { type: 'json' };
 import { type BundleSet, decodeBundleSet } from '../protocol/index.ts';
 import { buildKnowledgeBase } from './bundler.ts';
 import { makeGitHubRepository } from './github-repository.ts';
+import {
+  formatMediaTransferReport,
+  MediaTransferError,
+  pullMedia,
+  pushMedia,
+} from './media-transfer.ts';
 import { formatProblems, hasErrors, type Problem } from './problem.ts';
 import { formatPullReport, hasFailures, pullProposals } from './proposal-pull.ts';
 import { ProposalQueueError } from './proposal-queue.ts';
@@ -255,6 +261,50 @@ const appendJobSummary = (report: string) =>
     });
   });
 
+const mediaUrlFlag = Flag.String('url').pipe(
+  Flag.withDescription('URL of the Kemian server. Defaults to $KEMIAN_URL.'),
+  Flag.optional,
+);
+
+const readMediaServer = (url: Option.Option<string>) => {
+  const serverUrl = Option.getOrUndefined(url) ?? process.env['KEMIAN_URL'];
+  const token = process.env['KEMIAN_MEDIA_TOKEN'] ?? '';
+  if (serverUrl === undefined) {
+    return Effect.fail(new MediaTransferError({ reason: 'pass --url or set KEMIAN_URL' }));
+  }
+  if (token === '')
+    return Effect.fail(new MediaTransferError({ reason: 'set KEMIAN_MEDIA_TOKEN' }));
+  return Effect.succeed({ url: serverUrl, token });
+};
+
+const push = Command.make('push', { config: configFlag, url: mediaUrlFlag }, ({ config, url }) =>
+  Effect.gen(function* () {
+    const server = yield* readMediaServer(url);
+    const entries = yield* pushMedia({ configPath: config, server });
+    yield* Console.error(formatMediaTransferReport(entries));
+  }),
+).pipe(
+  Command.withDescription(
+    'Uploads media files the server lacks and records their sha256 and size in their descriptions.',
+  ),
+);
+
+const mediaPull = Command.make(
+  'pull',
+  { config: configFlag, url: mediaUrlFlag },
+  ({ config, url }) =>
+    Effect.gen(function* () {
+      const server = yield* readMediaServer(url);
+      const entries = yield* pullMedia({ configPath: config, server });
+      yield* Console.error(formatMediaTransferReport(entries));
+    }),
+).pipe(Command.withDescription('Downloads the media files missing locally.'));
+
+const media = Command.make('media').pipe(
+  Command.withDescription('Transfers media files between the knowledge base and the server.'),
+  Command.withSubcommands([push, mediaPull]),
+);
+
 const proposals = Command.make('proposals').pipe(
   Command.withDescription('Handles changes agents proposed through the editing tools.'),
   Command.withSubcommands([pull]),
@@ -262,7 +312,7 @@ const proposals = Command.make('proposals').pipe(
 
 const kemian = Command.make('kemian').pipe(
   Command.withDescription('Serves one Markdown knowledge base to different audiences over MCP.'),
-  Command.withSubcommands([check, build, publish, proposals]),
+  Command.withSubcommands([check, build, publish, media, proposals]),
 );
 
 const exitWithFailure = (message?: string) =>
@@ -286,6 +336,7 @@ Command.run(kemian, { version: packageJson.version }).pipe(
     GitHubSetupError: (error) => exitWithFailure(error.message),
     ProposalsFailedError: (error) => exitWithFailure(error.message),
     RepositoryNotFoundError: (error) => exitWithFailure(error.message),
+    MediaTransferError: (error) => exitWithFailure(error.message),
   }),
   Effect.provide(NodeServices.layer),
   NodeRuntime.runMain,
